@@ -1,26 +1,70 @@
+/*
+  AD7606 + RP2350 (Waveshare RP2350 Zero Mini) 100 kSPS continuous stream.
 
-#include <SPI.h>
+  The PIO0 sampler generates CONVST/CS/SCLK and reads V1..V4 on DOUTA at
+  exactly 100 kSPS (fixed 1500-cycle period at the 150 MHz PIO reference).
+  DMA streams the PIO RX FIFO into a 32 KB RAM ring buffer.  The CPU copies
+  each complete sample into 512-sample AD76 packets and writes them to USB
+  serial continuously:
+
+      "AD76" + uint32 firstSample + uint16 count + count * 4 int16
+
+  There is no firmware trigger or capture buffering: piezo_localizer.py and
+  piezo_calibrate_speed.py run the high-pass trigger on the PC from this
+  continuous stream and assemble 6 ms pre + 30 ms post windows (3600 samples
+  at 100 kSPS).  ad7606_plot.py displays the same stream as live waveforms.
+
+  Keep SAMPLE_RATE and the packet layout in sync with piezo_localizer.py.
+
+  Wiring (unchanged):
+    D7/DOUTA -> GP0 (PIO input)
+    CS       -> GP1 (PIO side-set)
+    RD/SCLK  -> GP2 (PIO side-set)
+    CONVST   -> GP4 (PIO set pins)
+    BUSY     -> GP5 (not used by the fixed timing loop)
+    RESET    -> GP6
+    RANGE    -> GND (-5 V to +5 V), OS0/1/2 -> GND, D8/DOUTB unconnected.
+
+  NOTE: 100 kSPS is the verified-by-design target here. 150/200 kSPS need
+  overlapping reads and are not enabled in this PIO program. Check timing with
+  a scope before trying faster rates.
+*/
+
+#include <Arduino.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hardware/pio.h"
+#include "hardware/dma.h"
+#include "hardware/clocks.h"
+#include "hardware/gpio.h"
+#include "ad7606_sampler.pio.h"
 
 // ---------------- PIN CONFIGURATION ----------------
 
-constexpr uint8_t PIN_MISO   = 0;
+constexpr uint8_t PIN_MISO   = 0;   // DOUTA
 constexpr uint8_t PIN_CS     = 1;
 constexpr uint8_t PIN_SCLK   = 2;
 constexpr uint8_t PIN_CONVST = 4;
-constexpr uint8_t PIN_BUSY   = 5;
+constexpr uint8_t PIN_BUSY   = 5;   // input only / not used by PIO timing
 constexpr uint8_t PIN_RESET  = 6;
 
-// ---------------- ACQUISITION ----------------
+// ---------------- ACQUISITION CONFIGURATION ----------------
+// Keep these in sync with piezo_localizer.py.
 
-constexpr uint32_t SAMPLE_RATE = 10000;
-constexpr uint32_t SAMPLE_PERIOD_US = 1000000UL / SAMPLE_RATE;
+constexpr uint32_t SAMPLE_RATE = 100000;
+constexpr float    ADC_RANGE_VOLTS = 5.0f;
 
-constexpr uint16_t FRAMES_PER_PACKET = 16;
+// Continuous stream packet size: 512 samples = 5.12 ms at 100 kSPS.
+// Payload is 512 * 8 + 10 = 4106 bytes (~400 KB/s).
+constexpr uint32_t STREAM_PACKET_SAMPLES = 512;
 
-constexpr uint32_t SPI_CLOCK = 1000000;
-
-// AD7606 serial interface, MSB first.
-SPISettings adcSPI(SPI_CLOCK, MSBFIRST, SPI_MODE2);
+// 32 KB DMA ring = 4096 samples at 2 uint32 words/sample = 40.96 ms.
+constexpr uint32_t RING_SAMPLES = 4096;
+constexpr uint32_t RING_WORDS = RING_SAMPLES * 2;
+constexpr uint32_t RING_BYTES = RING_WORDS * 4;  // 32768
+constexpr uint32_t RING_WORD_MASK = RING_WORDS - 1;
+constexpr uint32_t DMA_RING_BITS = 15;  // log2(32768 bytes)
 
 struct __attribute__((packed)) PacketHeader {
   char magic[4];
@@ -28,98 +72,80 @@ struct __attribute__((packed)) PacketHeader {
   uint16_t count;
 };
 
-struct Sample {
+struct __attribute__((packed)) Sample {
   int16_t channel[4];
 };
 
-Sample samples[FRAMES_PER_PACKET];
+// Written by DMA hardware, read by the CPU, so keep it volatile.
+alignas(RING_BYTES) static volatile uint32_t dma_ring[RING_WORDS];
+static Sample stream_packet[STREAM_PACKET_SAMPLES];
 
-uint32_t sampleNumber = 0;
-uint16_t packetCount = 0;
-uint32_t nextSampleTime = 0;
+static PIO adc_pio = pio0;
+static uint adc_sm = 0;
+static uint adc_sm_offset = 0;
+static int adc_dma_chan = -1;
+static pio_sm_config adc_sm_config;
+static uint32_t ring_base_addr = 0;
 
-uint32_t lateSamples = 0;
-uint32_t busyTimeouts = 0;
+// ---------------- ADC RESET ----------------
 
-// ---------------- ADC CONTROL ----------------
-
-void resetADC() {
+static void resetADC() {
+  pinMode(PIN_RESET, OUTPUT);
   digitalWrite(PIN_RESET, HIGH);
   delayMicroseconds(2);
   digitalWrite(PIN_RESET, LOW);
   delayMicroseconds(10);
 }
 
-bool readADC(Sample &result) {
+// ---------------- PIO + DMA START ----------------
 
-  // Start simultaneous conversion.
-  digitalWrite(PIN_CONVST, HIGH);
-  delayMicroseconds(1);
-  digitalWrite(PIN_CONVST, LOW);
+static void startSampling() {
+  pio_sm_set_enabled(adc_pio, adc_sm, false);
+  dma_channel_abort(adc_dma_chan);
 
-  // Wait for BUSY to indicate conversion has started.
-  uint32_t timeout = micros() + 100;
+  pio_sm_clear_fifos(adc_pio, adc_sm);
+  pio_sm_restart(adc_pio, adc_sm);
 
-  while (digitalRead(PIN_BUSY) == LOW) {
-    if ((int32_t)(micros() - timeout) >= 0) {
-      busyTimeouts++;
-      return false;
-    }
-  }
+  // Reset to wrap_target and reload the configuration.
+  pio_sm_init(adc_pio, adc_sm, adc_sm_offset, &adc_sm_config);
 
-  // Wait for conversion completion.
-  timeout = micros() + 100;
+  dma_channel_config dc = dma_channel_get_default_config(adc_dma_chan);
+  channel_config_set_transfer_data_size(&dc, DMA_SIZE_32);
+  channel_config_set_read_increment(&dc, false);
+  channel_config_set_write_increment(&dc, true);
+  channel_config_set_dreq(&dc, pio_get_dreq(adc_pio, adc_sm, false));
+  channel_config_set_ring(&dc, true, DMA_RING_BITS);  // wrap destination address
 
-  while (digitalRead(PIN_BUSY) == HIGH) {
-    if ((int32_t)(micros() - timeout) >= 0) {
-      busyTimeouts++;
-      return false;
-    }
-  }
+  // Large transfer count; the destination address wraps inside the 32 KB ring.
+  dma_channel_configure(
+      adc_dma_chan,
+      &dc,
+      dma_ring,                 // destination
+      &adc_pio->rxf[adc_sm],    // source: PIO RX FIFO
+      0xFFFFFFFFu,
+      true                      // start now
+  );
 
-  // Read V1, V2, V3, V4 over DOUTA.
-  SPI.beginTransaction(adcSPI);
-  digitalWrite(PIN_CS, LOW);
-
-  for (int i = 0; i < 4; i++) {
-    result.channel[i] = (int16_t)SPI.transfer16(0x0000);
-  }
-
-  digitalWrite(PIN_CS, HIGH);
-  SPI.endTransaction();
-
-  return true;
+  pio_sm_set_enabled(adc_pio, adc_sm, true);
 }
 
-// ---------------- USB PACKET TRANSFER ----------------
+// ---------------- SEND ONE STREAM PACKET ----------------
 
-void sendPacket() {
-
-  if (packetCount == 0) return;
-
+static void sendStreamPacket(uint32_t first_sample, uint32_t count) {
   PacketHeader header = {
-    {'A', 'D', '7', '6'},
-    sampleNumber - packetCount,
-    packetCount
+      {'A', 'D', '7', '6'},
+      first_sample,
+      (uint16_t)count
   };
 
-  Serial.write(
-    reinterpret_cast<const uint8_t*>(&header),
-    sizeof(header)
-  );
-
-  Serial.write(
-    reinterpret_cast<const uint8_t*>(samples),
-    packetCount * sizeof(Sample)
-  );
-
-  packetCount = 0;
+  Serial.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+  Serial.write(reinterpret_cast<const uint8_t*>(stream_packet),
+               count * sizeof(Sample));
 }
 
 // ---------------- SETUP ----------------
 
 void setup() {
-
   pinMode(PIN_CS, OUTPUT);
   pinMode(PIN_CONVST, OUTPUT);
   pinMode(PIN_RESET, OUTPUT);
@@ -129,48 +155,110 @@ void setup() {
   digitalWrite(PIN_CONVST, LOW);
   digitalWrite(PIN_RESET, LOW);
 
-  // Configure SPI0.
-  SPI.setRX(PIN_MISO);
-  SPI.setSCK(PIN_SCLK);
-  SPI.setTX(-1);
-  SPI.begin();
-
   Serial.begin(115200);
 
   resetADC();
 
-  // Wait for the PC to open the USB serial port.
+  // Wait briefly for the PC to open the USB serial port.
   uint32_t start = millis();
   while (!Serial && millis() - start < 5000) {
     delay(10);
   }
+  delay(50);
 
-  nextSampleTime = micros();
+  // ---- Claim PIO state machine and load the fixed-rate sampler ----------
+  if (!pio_can_add_program(adc_pio, &ad7606_sampler_program)) {
+    Serial.println("ERROR: not enough PIO instruction space");
+    while (true) { delay(1000); }
+  }
+  adc_sm = pio_claim_unused_sm(adc_pio, true);
+  adc_sm_offset = pio_add_program(adc_pio, &ad7606_sampler_program);
+
+  pio_gpio_init(adc_pio, PIN_MISO);
+  pio_gpio_init(adc_pio, PIN_CS);
+  pio_gpio_init(adc_pio, PIN_SCLK);
+  pio_gpio_init(adc_pio, PIN_CONVST);
+
+  // Bypass the 2-cycle input synchroniser for the 12.5 MHz DOUTA sampling.
+  hw_set_bits(&adc_pio->input_sync_bypass, 1u << PIN_MISO);
+
+  // CS + SCLK are the two consecutive side-set pins GP1, GP2.
+  pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_CS, 2, true);
+  pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_CONVST, 1, true);
+  pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_MISO, 1, false);
+  pio_sm_set_pins_with_mask(
+      adc_pio, adc_sm, (1u << PIN_CS) | (1u << PIN_SCLK),
+      (1u << PIN_CS) | (1u << PIN_SCLK));  // idle CS high, SCLK high
+
+  adc_sm_config = ad7606_sampler_program_get_default_config(adc_sm_offset);
+  sm_config_set_sideset_pins(&adc_sm_config, PIN_CS);   // bit0=CS, bit1=SCLK
+  sm_config_set_set_pins(&adc_sm_config, PIN_CONVST, 1);
+  sm_config_set_in_pins(&adc_sm_config, PIN_MISO);
+  sm_config_set_in_shift(&adc_sm_config, false, true, 32); // MSB-first, autopush 32
+  sm_config_set_fifo_join(&adc_sm_config, PIO_FIFO_JOIN_RX);
+
+  // Program is written for a 150 MHz PIO clock. Scale the divider if the
+  // system clock differs so the 100 kSPS period and 12.5 MHz SCLK stay exact.
+  float div = (float)clock_get_hz(clk_sys) / 150000000.0f;
+  sm_config_set_clkdiv(&adc_sm_config, div);
+
+  pio_sm_init(adc_pio, adc_sm, adc_sm_offset, &adc_sm_config);
+
+  adc_dma_chan = dma_claim_unused_channel(true);
+  ring_base_addr = (uint32_t)(uintptr_t)dma_ring;
+
+  startSampling();
+
+  Serial.println("AD7606 ready: 100000 SPS continuous stream");
 }
 
 // ---------------- MAIN LOOP ----------------
 
 void loop() {
+  static uint32_t read_word_index = 0;
+  static uint64_t sample_index = 0;
+  static uint32_t stream_packet_count = 0;
+  static uint32_t stream_packet_first_sample = 0;
 
-  // Maintain a nominal sampling interval.
-  while ((int32_t)(micros() - nextSampleTime) < 0) {
-    // Wait for next sample.
+  // Current DMA write position in words, wrapped to the ring.
+  uint32_t write_word_index =
+      ((dma_hw->ch[adc_dma_chan].write_addr - ring_base_addr) >> 2)
+      & RING_WORD_MASK;
+
+  uint32_t available_words =
+      (write_word_index - read_word_index) & RING_WORD_MASK;
+
+  if (available_words < 2) {
+    return;  // wait for the next sample (2 words)
   }
 
-  uint32_t now = micros();
+  // Read one complete sample from the ring.
+  uint32_t word0 = dma_ring[read_word_index];
+  uint32_t word1 = dma_ring[(read_word_index + 1) & RING_WORD_MASK];
+  read_word_index = (read_word_index + 2) & RING_WORD_MASK;
 
-  if ((int32_t)(now - nextSampleTime) > 5) {
-    lateSamples++;
+  const uint32_t abs_index = (uint32_t)sample_index;
+  sample_index++;
+
+  // Host disconnected: drain the ring but drop any partial packet.
+  if (!Serial) {
+    stream_packet_count = 0;
+    return;
   }
 
-  nextSampleTime += SAMPLE_PERIOD_US;
-
-  if (readADC(samples[packetCount])) {
-    packetCount++;
-    sampleNumber++;
+  if (stream_packet_count == 0) {
+    stream_packet_first_sample = abs_index;
   }
 
-  if (packetCount >= FRAMES_PER_PACKET) {
-    sendPacket();
+  Sample s;
+  s.channel[0] = (int16_t)(word0 >> 16);    // V1 / Piezo 1
+  s.channel[1] = (int16_t)(word0 & 0xFFFF); // V2 / Piezo 2
+  s.channel[2] = (int16_t)(word1 >> 16);    // V3 / Piezo 3
+  s.channel[3] = (int16_t)(word1 & 0xFFFF); // V4 / Piezo 4
+  stream_packet[stream_packet_count++] = s;
+
+  if (stream_packet_count >= STREAM_PACKET_SAMPLES) {
+    sendStreamPacket(stream_packet_first_sample, stream_packet_count);
+    stream_packet_count = 0;
   }
 }

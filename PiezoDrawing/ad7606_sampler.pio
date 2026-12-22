@@ -1,0 +1,63 @@
+﻿; Fixed-rate AD7606 sampler for 100 kSPS burst capture.
+;
+; The loop period is EXACTLY 1500 PIO clock cycles at the 150 MHz reference
+; clock (10 us = 100 kSPS):
+;   - CONVST pulse, then a fixed 4.5 us wait (> max conversion time 4.2 us)
+;   - read four 16-bit channels on DOUTA, 64 SCLK cycles at 12.5 MHz (5.12 us)
+;   - pad the rest of the 10 us period
+; No BUSY wait is needed: the read starts after the guaranteed conversion time
+; and finishes before the next CONVST. SCLK idle state is high (SPI mode 2).
+;
+; Pins:
+;   side-set base GP1: bit 0 = CS, bit 1 = SCLK  (CS=active low, SCLK idle high)
+;   set pins   GP4  : CONVST (active high pulse)
+;   in pins    GP0  : DOUTA / MISO
+;
+; Two 32-bit words are autopushed per sample:
+;   word0 = (V1 << 16) | V2
+;   word1 = (V3 << 16) | V4
+
+.program ad7606_sampler
+.side_set 2 opt
+
+.wrap_target
+    set pins, 1                 side 0b11   ; 1   CONVST high; CS high, SCLK high
+    nop [3]                     side 0b11   ; 4   high pulse ~33 ns
+    set pins, 0                 side 0b11   ; 1   CONVST low
+
+    set y, 3                    side 0b11   ; 1   wait 4 * 162 + 1 = 649 cycles
+wait_outer:
+    set x, 31                   side 0b11   ; 1
+wait_inner:
+    nop [3]                     side 0b11   ; 4
+    jmp x-- wait_inner          side 0b11   ; 1   32 * 5 = 160 cycles
+    jmp y-- wait_outer          side 0b11   ; 1   4 outer passes = 648 cycles
+
+    nop [3]                     side 0b11   ; 5 * 4 = 20 cycles
+    nop [3]                     side 0b11
+    nop [3]                     side 0b11
+    nop [3]                     side 0b11
+    nop [3]                     side 0b11   ; total since CONVST = 675 cycles (4.5 us)
+
+    set x, 31                   side 0b10   ; 1   CS low, SCLK high
+    nop [3]                     side 0b10   ; 4
+    nop [1]                     side 0b10   ; 2   CS setup 7 cycles
+    set y, 1                    side 0b10   ; 1   2 words (y = 1 -> 2 passes)
+
+word_loop:
+    set x, 31                   side 0b10   ; 1   32 bits per word
+bit_loop:
+    nop [1]                     side 0b00   ; 2   SCLK low
+    in pins, 1 [1]              side 0b00   ; 2   sample DOUTA while SCLK low
+    nop                         side 0b00   ; 1
+    nop [3]                     side 0b10   ; 4   SCLK high
+    jmp x-- bit_loop [2]        side 0b10   ; 3   total 12 cycles/bit = 12.5 MHz
+    jmp y-- word_loop           side 0b10   ; 1   next 32-bit word (autopush 32)
+
+    nop [2]                     side 0b11   ; 3   CS high, SCLK high
+    set y, 7                    side 0b11   ; 1   pad: 1 + 8*5 + 1 = 42 cycles
+pad_loop:
+    nop [3]                     side 0b11   ; 4
+    jmp y-- pad_loop            side 0b11   ; 1
+    nop                         side 0b11   ; 1
+.wrap

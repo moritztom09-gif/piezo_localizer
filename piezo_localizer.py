@@ -1,8 +1,8 @@
 """
 Piezo impact localizer for the AD7606 + RP2350 acquisition stream.
 
-The firmware (PiezoDrawing.ino) streams continuous 10 kSPS ADC packets over
-USB serial, 16 samples per packet:
+The firmware (PiezoDrawing.ino) streams continuous 100 kSPS ADC packets over
+USB serial, 512 samples per packet:
 
     char magic[4] = "AD76"
     uint32 first_sample
@@ -11,7 +11,7 @@ USB serial, 16 samples per packet:
 
 The trigger runs on the PC: a streaming high-pass detector finds each tap and
 captures PRE_SAMPLES before it plus POST_SAMPLES starting at the trigger.  The
-captured window has PRE_SAMPLES + POST_SAMPLES samples (360 at 10 kSPS: 6 ms
+captured window has PRE_SAMPLES + POST_SAMPLES samples (3600 at 100 kSPS: 6 ms
 pre-trigger, 30 ms post-trigger), with the trigger sample at index
 PRE_SAMPLES.
 
@@ -90,7 +90,6 @@ import struct
 import threading
 import queue
 import time
-from collections import deque
 
 import numpy as np
 import serial
@@ -122,8 +121,8 @@ SENSOR_POSITIONS_M = {
 # ---- Calibration values ----------------------------------------------------
 # ===== BEGIN CALIBRATION BLOCK =====
 # Replace this block with the block printed by piezo_calibrate_speed.py.
-# Values below are from earlier 10 kSPS runs; re-run calibration after layout,
-# sensor, or wiring changes and paste the new block here.
+# Values below are from earlier 10 kSPS runs; recalibrate at 100 kSPS and
+# paste the new block here after wiring/layout changes.
 WAVE_SPEED_MPS = 525.0
 
 # Relative timing offset of each channel, in seconds, vs Piezo 1 (channel 0).
@@ -161,26 +160,26 @@ CHANNEL_COLORS = ["#ff6b6b", "#4dabf7", "#51cf66", "#ffd43b"]
 
 # ---- Acquisition protocol --------------------------------------------------
 
-# Must match PiezoDrawing.ino (10 kSPS continuous stream).
-SAMPLE_RATE = 10000                 # 10 kSPS continuous stream
+# Must match PiezoDrawing.ino (100 kSPS continuous stream).
+SAMPLE_RATE = 100000                # 100 kSPS continuous stream
 ADC_RANGE_VOLTS = 5.0
 PRE_TRIGGER_S = 0.006
 POST_TRIGGER_S = 0.030
-PRE_SAMPLES = int(round(PRE_TRIGGER_S * SAMPLE_RATE))    # 60
-POST_SAMPLES = int(round(POST_TRIGGER_S * SAMPLE_RATE))  # 300
-WINDOW_SAMPLES = PRE_SAMPLES + POST_SAMPLES              # 360
+PRE_SAMPLES = int(round(PRE_TRIGGER_S * SAMPLE_RATE))    # 600
+POST_SAMPLES = int(round(POST_TRIGGER_S * SAMPLE_RATE))  # 3000
+WINDOW_SAMPLES = PRE_SAMPLES + POST_SAMPLES              # 3600
 
 MAGIC = b"AD76"
 HEADER_SIZE = 10
-# The firmware streams 16-sample packets; accept any valid count up to this
+# The firmware streams 512-sample packets; accept any valid count up to this
 # sanity limit.
 MAX_FRAMES_PER_PACKET = 20000
 
-# PC-side trigger on the continuous 10 kSPS stream.
+# PC-side trigger on the continuous 100 kSPS stream.
 TRIGGER_THRESHOLD_MV = 3.0
 TRIGGER_THRESHOLD_V = TRIGGER_THRESHOLD_MV / 1000.0
 TRIGGER_HIGHPASS_TAU_S = 0.05
-TRIGGER_HIT_WINDOW = 10       # 1.0 ms at 10 kSPS
+TRIGGER_HIT_WINDOW = 100      # 1.0 ms at 100 kSPS (matches the 10 kSPS setup)
 TRIGGER_HITS_REQUIRED = 2     # reject isolated noise spikes
 REARM_HOLD_S = 0.120          # ignore ringing after a capture
 REARM_QUIET_S = 0.030         # then require quiet before re-arming
@@ -235,7 +234,7 @@ def remove_dc_window(window_s, pre_samples=None):
 
 
 class StreamTrigger:
-    """PC-side high-pass trigger for the continuous 10 kSPS ADC stream.
+    """PC-side high-pass trigger for the continuous 100 kSPS ADC stream.
 
     Feed each incoming packet as volts, shape (N, 4).  Completed captures are
     returned as arrays of shape (PRE_SAMPLES + POST_SAMPLES, 4) in raw volts
@@ -244,7 +243,8 @@ class StreamTrigger:
     One physical tap yields one capture: after a capture the detector waits
     REARM_HOLD_S and then requires REARM_QUIET_S below the trigger level before
     re-arming.  Isolated spikes are ignored by requiring several threshold hits
-    within a short sample window.
+    within a short sample window.  Packets are processed with vectorized
+    baseline/peak detection so the 100 kSPS stream stays responsive.
     """
 
     def __init__(self, sample_rate=SAMPLE_RATE, pre_samples=PRE_SAMPLES,
@@ -270,19 +270,56 @@ class StreamTrigger:
     def reset(self):
         self.baseline = np.zeros(4, dtype=float)
         self.have_baseline = False
-        self.history = deque(maxlen=self.pre_samples)
+        self.history = np.zeros((self.pre_samples, 4), dtype=float)
+        self.history_fill = 0
+        self.history_index = 0
         self.armed = False
         self.holdoff_remaining = self.holdoff_samples
         self.quiet_count = 0
         self.hit_history = 0
-        self.capture = None
+        self.capture_chunks = None
+        self.capture_len = 0
 
     def set_threshold_mv(self, threshold_mv):
         self.threshold_v = float(threshold_mv) / 1000.0
 
-    def _finish_capture(self, windows):
-        windows.append(np.asarray(self.capture, dtype=float))
-        self.capture = None
+    def _history_append(self, arr):
+        arr = np.asarray(arr, dtype=float)
+        n = arr.shape[0]
+        if n == 0:
+            return
+        if n >= self.pre_samples:
+            self.history[:] = arr[-self.pre_samples:]
+            self.history_fill = self.pre_samples
+            self.history_index = 0
+            return
+
+        start = self.history_index
+        end = start + n
+        if end <= self.pre_samples:
+            self.history[start:end] = arr
+        else:
+            first = self.pre_samples - start
+            self.history[start:] = arr[:first]
+            self.history[:end - self.pre_samples] = arr[first:]
+        self.history_index = end % self.pre_samples
+        if self.history_fill < self.pre_samples:
+            self.history_fill = min(
+                self.pre_samples, self.history_fill + n
+            )
+
+    def _history_snapshot(self):
+        if self.history_fill < self.pre_samples:
+            return self.history[:self.history_fill].copy()
+        idx = self.history_index
+        return np.concatenate(
+            (self.history[idx:], self.history[:idx]), axis=0
+        )
+
+    def _emit_capture(self, windows):
+        windows.append(np.concatenate(self.capture_chunks, axis=0))
+        self.capture_chunks = None
+        self.capture_len = 0
         self.armed = False
         self.holdoff_remaining = self.holdoff_samples
         self.quiet_count = 0
@@ -292,49 +329,101 @@ class StreamTrigger:
         samples_v = np.asarray(samples_v, dtype=float)
         if samples_v.ndim == 1:
             samples_v = samples_v.reshape(-1, 4)
+        n_total = samples_v.shape[0]
+        if n_total == 0:
+            return []
+
+        # High-pass baseline: one IEMA update per packet (the time constant is
+        # 50 ms, so a 5.12 ms packet-level update is effectively exact).
+        if not self.have_baseline:
+            self.baseline = samples_v[0].copy()
+            self.have_baseline = True
+
+        alpha_packet = 1.0 - (1.0 - self.alpha) ** n_total
+        mean = np.mean(samples_v, axis=0)
+        new_baseline = self.baseline + alpha_packet * (mean - self.baseline)
+        hp = samples_v - new_baseline
+        peaks = np.max(np.abs(hp), axis=1)
+        hits = peaks >= self.threshold_v
+        self.baseline = new_baseline
 
         windows = []
-        for sample in samples_v:
-            if not self.have_baseline:
-                self.baseline = sample.copy()
-                self.have_baseline = True
+        pos = 0
+        while pos < n_total:
+            if self.capture_chunks is not None:
+                need = self.window_samples - self.capture_len
+                take = min(need, n_total - pos)
+                chunk = samples_v[pos:pos + take]
+                self.capture_chunks.append(chunk)
+                self._history_append(chunk)
+                self.capture_len += take
+                pos += take
+                if self.capture_len >= self.window_samples:
+                    self._emit_capture(windows)
+                continue
 
-            self.baseline += self.alpha * (sample - self.baseline)
-            hp = sample - self.baseline
-            peak = float(np.max(np.abs(hp)))
-
-            if self.capture is not None:
-                self.capture.append(sample.copy())
-                if len(self.capture) >= self.window_samples:
-                    self._finish_capture(windows)
-            elif not self.armed:
+            if not self.armed:
                 if self.holdoff_remaining > 0:
-                    self.holdoff_remaining -= 1
-                else:
-                    if peak < self.threshold_v:
-                        self.quiet_count += 1
-                    else:
-                        self.quiet_count = 0
-                    if (
-                        self.quiet_count >= self.quiet_samples_needed
-                        and len(self.history) >= self.pre_samples
-                    ):
-                        self.armed = True
-                        self.hit_history = 0
-            else:
-                hit = 1 if peak >= self.threshold_v else 0
-                self.hit_history = (
-                    (self.hit_history << 1) | hit
-                ) & self.hit_mask
-                if self.hit_history.bit_count() >= self.hits_required:
-                    # history contains the samples just before this trigger.
-                    self.capture = list(self.history) + [sample.copy()]
-                    self.armed = False
-                    self.hit_history = 0
-                    if len(self.capture) >= self.window_samples:
-                        self._finish_capture(windows)
+                    take = min(self.holdoff_remaining, n_total - pos)
+                    self._history_append(samples_v[pos:pos + take])
+                    self.holdoff_remaining -= take
+                    pos += take
+                    continue
 
-            self.history.append(sample.copy())
+                # Scan for a continuous quiet interval before re-arming.
+                i = pos
+                while i < n_total:
+                    if hits[i]:
+                        self.quiet_count = 0
+                    else:
+                        self.quiet_count += 1
+                        if (
+                            self.quiet_count >= self.quiet_samples_needed
+                            and self.history_fill >= self.pre_samples
+                        ):
+                            self.armed = True
+                            self.hit_history = 0
+                            i += 1
+                            break
+                    i += 1
+                if i > pos:
+                    self._history_append(samples_v[pos:i])
+                pos = i
+                continue
+
+            # Armed: scan this packet for the threshold-hit confirmation.
+            trigger_at = None
+            hit_history = self.hit_history
+            for i in range(pos, n_total):
+                hit_history = (
+                    (hit_history << 1) | (1 if hits[i] else 0)
+                ) & self.hit_mask
+                if hit_history.bit_count() >= self.hits_required:
+                    trigger_at = i
+                    break
+
+            if trigger_at is None:
+                self._history_append(samples_v[pos:])
+                self.hit_history = hit_history
+                pos = n_total
+                continue
+
+            # history must contain every sample just before this trigger.
+            if trigger_at > pos:
+                self._history_append(samples_v[pos:trigger_at])
+
+            # history holds the samples just before this trigger; the trigger
+            # sample itself is the first post-trigger sample of the window.
+            pre = self._history_snapshot()
+            trigger_sample = samples_v[trigger_at:trigger_at + 1]
+            self.capture_chunks = [pre, trigger_sample]
+            self.capture_len = self.pre_samples + 1
+            self._history_append(trigger_sample)
+            self.armed = False
+            self.hit_history = 0
+            pos = trigger_at + 1
+            if self.capture_len >= self.window_samples:
+                self._emit_capture(windows)
 
         return windows
 
@@ -745,7 +834,7 @@ def serial_reader(port, data_queue, stop_event, command_queue=None,
     try:
         with serial.Serial(port, 115200, timeout=0.1) as ser:
             print(f"Connected to {port}")
-            print("Waiting for 10 kSPS ADC stream...")
+            print("Waiting for 100 kSPS ADC stream...")
             while not stop_event.is_set():
                 if command_queue is not None:
                     try:
@@ -840,7 +929,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
             threshold_v=TRIGGER_THRESHOLD_V
         )
 
-        self.setWindowTitle("AD7606 Piezo Impact Localizer - 10 kSPS")
+        self.setWindowTitle("AD7606 Piezo Impact Localizer - 100 kSPS")
         self.resize(1450, 860)
 
         # ---- Live-tunable parameters --------------------------------------
@@ -889,7 +978,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
 
         controls.addSpacing(18)
         info_label = QtWidgets.QLabel(
-            f"10 kSPS stream | {WINDOW_SAMPLES} samples/capture | "
+            f"100 kSPS stream | {WINDOW_SAMPLES} samples/capture | "
             f"TDOA: cross-correlation"
         )
         controls.addWidget(info_label)
@@ -915,7 +1004,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         self.trigger_threshold_spin.setSingleStep(0.5)
         self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
         self.trigger_threshold_spin.setToolTip(
-            "Software trigger level on the 10 kSPS stream, using the "
+            "Software trigger level on the 100 kSPS stream, using the "
             "high-passed signal. Raise it if noise triggers continuously; "
             "lower it if light taps are missed."
         )
@@ -1018,7 +1107,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------- streaming
 
     def _on_timer(self):
-        """Drain the incoming 10 kSPS stream and process completed captures."""
+        """Drain the incoming 100 kSPS stream and process completed captures."""
         while True:
             try:
                 _first_sample, samples = self.data_queue.get_nowait()
@@ -1039,7 +1128,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
             self.connection_label.setText("Waiting for ADC stream...")
         elif time.time() - self.last_packet_time < 2.0:
             self.connection_label.setText(
-                f"10 kSPS stream live | impacts: {self.event_count}"
+                f"100 kSPS stream live | impacts: {self.event_count}"
             )
         else:
             self.connection_label.setText(

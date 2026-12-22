@@ -1,5 +1,5 @@
 """
-Wave-speed and channel-offset calibration for the AD7606 10 kSPS stream.
+Wave-speed and channel-offset calibration for the AD7606 100 kSPS stream.
 
 Run:
     python piezo_calibrate_speed.py
@@ -34,7 +34,7 @@ The fit uses the median TDOA at each position.  TDOA is measured with the same
 band-passed analytic-envelope cross-correlation used by the localizer, with
 sub-sample interpolation.  It falls back to threshold onsets only if the
 correlation is too weak.  Triggering happens on the PC from the continuous
-10 kSPS stream, so the trigger point setting takes effect immediately.
+100 kSPS stream, so the trigger point setting takes effect immediately.
 
 The output block updates WAVE_SPEED_MPS and CHANNEL_OFFSETS_S.  To calibrate a
 different sensor's offset vs Piezo 1, select that sensor in "Other sensor" and
@@ -231,7 +231,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
         )
 
         self.setWindowTitle(
-            "Piezo Wave-Speed Calibration - 10 kSPS"
+            "Piezo Wave-Speed Calibration - 100 kSPS"
         )
         self.resize(1450, 800)
 
@@ -362,7 +362,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
         self.trigger_threshold_spin.setSingleStep(0.5)
         self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
         self.trigger_threshold_spin.setToolTip(
-            "Software trigger level on the 10 kSPS stream, using the "
+            "Software trigger level on the 100 kSPS stream, using the "
             "high-passed signal. Takes effect immediately. Raise it if "
             "noise triggers continuously; lower it if light taps are missed."
         )
@@ -521,7 +521,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
             self.connection_label.setText("Waiting for ADC stream...")
         elif time.time() - self.last_packet_time < 2.0:
             self.connection_label.setText(
-                f"10 kSPS stream live | captures: {self.capture_count}"
+                f"100 kSPS stream live | captures: {self.capture_count}"
             )
         else:
             self.connection_label.setText(
@@ -700,7 +700,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
             return
 
         lines = [
-            "Wave-speed / channel-offset calibration (10 kSPS stream)",
+            "Wave-speed / channel-offset calibration (100 kSPS stream)",
             "",
             f"Reference sensor: {CHANNEL_NAMES[self.channel_a]}",
             f"Other sensor: {CHANNEL_NAMES[self.channel_b]}",

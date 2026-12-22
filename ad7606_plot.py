@@ -1,9 +1,9 @@
 """
-AD7606 live waveform viewer (10 kSPS continuous stream).
+AD7606 live waveform viewer (100 kSPS continuous stream).
 
-The firmware streams continuous 10 kSPS ADC packets of 16 samples. This viewer
-appends them to a rolling buffer and displays the newest window on four linked
-plots.
+The firmware streams continuous 100 kSPS ADC packets of 512 samples. This
+viewer appends them to a rolling buffer and displays the newest window on four
+linked plots.
 
 Controls in the status bar:
   - Remove DC per channel: subtract each channel's mean over the visible window.
@@ -25,8 +25,8 @@ from pyqtgraph.Qt import QtWidgets, QtCore
 
 # ---------------- CONFIGURATION ----------------
 
-ADC_SAMPLE_RATE = 10000
-DISPLAY_WINDOW_S = 0.50
+ADC_SAMPLE_RATE = 100000
+DISPLAY_WINDOW_S = 0.050
 DISPLAY_SAMPLES = int(round(DISPLAY_WINDOW_S * ADC_SAMPLE_RATE))
 
 ADC_RANGE_VOLTS = 5.0
@@ -71,7 +71,7 @@ def serial_reader(port):
     try:
         with serial.Serial(port, 115200, timeout=0.1) as ser:
             print(f"Connected to {port}")
-            print("Waiting for 10 kSPS ADC stream...")
+            print("Waiting for 100 kSPS ADC stream...")
 
             while running:
                 chunk = ser.read(1024)
@@ -142,7 +142,7 @@ class PlotWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("AD7606 Live Waveforms - 10 kSPS")
+        self.setWindowTitle("AD7606 Live Waveforms - 100 kSPS")
         self.resize(1150, 850)
 
         self.plot_widget = pg.GraphicsLayoutWidget()
