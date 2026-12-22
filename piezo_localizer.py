@@ -1,16 +1,19 @@
 """
 Piezo impact localizer for the AD7606 + RP2350 acquisition stream.
 
-The firmware (PiezoDrawing.ino) runs at 100 kSPS and sends triggered burst
-windows over USB serial.  Each packet has the same binary layout as before:
+The firmware (PiezoDrawing.ino) streams continuous 10 kSPS ADC packets over
+USB serial, 16 samples per packet:
 
     char magic[4] = "AD76"
     uint32 first_sample
     uint16 count
     count * int16 channel[4]       # four simultaneous ADC samples
 
-In burst mode count = PRE_SAMPLES + POST_SAMPLES (3600 at 100 kSPS).  The
-trigger sample is at index PRE_SAMPLES in the window (6 ms pre, 30 ms post).
+The trigger runs on the PC: a streaming high-pass detector finds each tap and
+captures PRE_SAMPLES before it plus POST_SAMPLES starting at the trigger.  The
+captured window has PRE_SAMPLES + POST_SAMPLES samples (360 at 10 kSPS: 6 ms
+pre-trigger, 30 ms post-trigger), with the trigger sample at index
+PRE_SAMPLES.
 
 
 Calibration
@@ -87,6 +90,7 @@ import struct
 import threading
 import queue
 import time
+from collections import deque
 
 import numpy as np
 import serial
@@ -118,7 +122,8 @@ SENSOR_POSITIONS_M = {
 # ---- Calibration values ----------------------------------------------------
 # ===== BEGIN CALIBRATION BLOCK =====
 # Replace this block with the block printed by piezo_calibrate_speed.py.
-# PLACEHOLDERS from the earlier 10 kSPS runs; recalibrate at 100 kSPS and paste.
+# Values below are from earlier 10 kSPS runs; re-run calibration after layout,
+# sensor, or wiring changes and paste the new block here.
 WAVE_SPEED_MPS = 525.0
 
 # Relative timing offset of each channel, in seconds, vs Piezo 1 (channel 0).
@@ -156,24 +161,29 @@ CHANNEL_COLORS = ["#ff6b6b", "#4dabf7", "#51cf66", "#ffd43b"]
 
 # ---- Acquisition protocol --------------------------------------------------
 
-# Must match PiezoDrawing.ino.
-SAMPLE_RATE = 100000                # 100 kSPS burst mode
+# Must match PiezoDrawing.ino (10 kSPS continuous stream).
+SAMPLE_RATE = 10000                 # 10 kSPS continuous stream
 ADC_RANGE_VOLTS = 5.0
 PRE_TRIGGER_S = 0.006
 POST_TRIGGER_S = 0.030
-PRE_SAMPLES = int(round(PRE_TRIGGER_S * SAMPLE_RATE))    # 600
-POST_SAMPLES = int(round(POST_TRIGGER_S * SAMPLE_RATE))  # 3000
-WINDOW_SAMPLES = PRE_SAMPLES + POST_SAMPLES              # 3600
+PRE_SAMPLES = int(round(PRE_TRIGGER_S * SAMPLE_RATE))    # 60
+POST_SAMPLES = int(round(POST_TRIGGER_S * SAMPLE_RATE))  # 300
+WINDOW_SAMPLES = PRE_SAMPLES + POST_SAMPLES              # 360
 
 MAGIC = b"AD76"
 HEADER_SIZE = 10
-# A burst packet is larger than the old 16-sample stream packets. Accept any
-# valid count up to this sanity limit.
+# The firmware streams 16-sample packets; accept any valid count up to this
+# sanity limit.
 MAX_FRAMES_PER_PACKET = 20000
 
-# Firmware trigger boot default (adjustable over serial) and window.
+# PC-side trigger on the continuous 10 kSPS stream.
 TRIGGER_THRESHOLD_MV = 3.0
 TRIGGER_THRESHOLD_V = TRIGGER_THRESHOLD_MV / 1000.0
+TRIGGER_HIGHPASS_TAU_S = 0.05
+TRIGGER_HIT_WINDOW = 10       # 1.0 ms at 10 kSPS
+TRIGGER_HITS_REQUIRED = 2     # reject isolated noise spikes
+REARM_HOLD_S = 0.120          # ignore ringing after a capture
+REARM_QUIET_S = 0.030         # then require quiet before re-arming
 
 # ---- Onset / TDOA estimator ------------------------------------------------
 
@@ -222,6 +232,111 @@ def remove_dc_window(window_s, pre_samples=None):
     else:
         baseline = np.mean(window, axis=0, keepdims=True)
     return window - baseline
+
+
+class StreamTrigger:
+    """PC-side high-pass trigger for the continuous 10 kSPS ADC stream.
+
+    Feed each incoming packet as volts, shape (N, 4).  Completed captures are
+    returned as arrays of shape (PRE_SAMPLES + POST_SAMPLES, 4) in raw volts
+    with the trigger sample at index PRE_SAMPLES.
+
+    One physical tap yields one capture: after a capture the detector waits
+    REARM_HOLD_S and then requires REARM_QUIET_S below the trigger level before
+    re-arming.  Isolated spikes are ignored by requiring several threshold hits
+    within a short sample window.
+    """
+
+    def __init__(self, sample_rate=SAMPLE_RATE, pre_samples=PRE_SAMPLES,
+                 post_samples=POST_SAMPLES,
+                 threshold_v=TRIGGER_THRESHOLD_V,
+                 highpass_tau_s=TRIGGER_HIGHPASS_TAU_S,
+                 hit_window=TRIGGER_HIT_WINDOW,
+                 hits_required=TRIGGER_HITS_REQUIRED,
+                 holdoff_s=REARM_HOLD_S, quiet_s=REARM_QUIET_S):
+        self.fs = float(sample_rate)
+        self.pre_samples = int(pre_samples)
+        self.post_samples = int(post_samples)
+        self.window_samples = self.pre_samples + self.post_samples
+        self.threshold_v = float(threshold_v)
+        self.alpha = highpass_alpha(highpass_tau_s, self.fs)
+        self.hit_window = int(hit_window)
+        self.hit_mask = (1 << self.hit_window) - 1
+        self.hits_required = int(hits_required)
+        self.holdoff_samples = int(round(holdoff_s * self.fs))
+        self.quiet_samples_needed = int(round(quiet_s * self.fs))
+        self.reset()
+
+    def reset(self):
+        self.baseline = np.zeros(4, dtype=float)
+        self.have_baseline = False
+        self.history = deque(maxlen=self.pre_samples)
+        self.armed = False
+        self.holdoff_remaining = self.holdoff_samples
+        self.quiet_count = 0
+        self.hit_history = 0
+        self.capture = None
+
+    def set_threshold_mv(self, threshold_mv):
+        self.threshold_v = float(threshold_mv) / 1000.0
+
+    def _finish_capture(self, windows):
+        windows.append(np.asarray(self.capture, dtype=float))
+        self.capture = None
+        self.armed = False
+        self.holdoff_remaining = self.holdoff_samples
+        self.quiet_count = 0
+        self.hit_history = 0
+
+    def process(self, samples_v):
+        samples_v = np.asarray(samples_v, dtype=float)
+        if samples_v.ndim == 1:
+            samples_v = samples_v.reshape(-1, 4)
+
+        windows = []
+        for sample in samples_v:
+            if not self.have_baseline:
+                self.baseline = sample.copy()
+                self.have_baseline = True
+
+            self.baseline += self.alpha * (sample - self.baseline)
+            hp = sample - self.baseline
+            peak = float(np.max(np.abs(hp)))
+
+            if self.capture is not None:
+                self.capture.append(sample.copy())
+                if len(self.capture) >= self.window_samples:
+                    self._finish_capture(windows)
+            elif not self.armed:
+                if self.holdoff_remaining > 0:
+                    self.holdoff_remaining -= 1
+                else:
+                    if peak < self.threshold_v:
+                        self.quiet_count += 1
+                    else:
+                        self.quiet_count = 0
+                    if (
+                        self.quiet_count >= self.quiet_samples_needed
+                        and len(self.history) >= self.pre_samples
+                    ):
+                        self.armed = True
+                        self.hit_history = 0
+            else:
+                hit = 1 if peak >= self.threshold_v else 0
+                self.hit_history = (
+                    (self.hit_history << 1) | hit
+                ) & self.hit_mask
+                if self.hit_history.bit_count() >= self.hits_required:
+                    # history contains the samples just before this trigger.
+                    self.capture = list(self.history) + [sample.copy()]
+                    self.armed = False
+                    self.hit_history = 0
+                    if len(self.capture) >= self.window_samples:
+                        self._finish_capture(windows)
+
+            self.history.append(sample.copy())
+
+        return windows
 
 
 def estimate_arrival(window_s, fs, pre_samples,
@@ -630,7 +745,7 @@ def serial_reader(port, data_queue, stop_event, command_queue=None,
     try:
         with serial.Serial(port, 115200, timeout=0.1) as ser:
             print(f"Connected to {port}")
-            print("Waiting for ADC burst packets...")
+            print("Waiting for 10 kSPS ADC stream...")
             while not stop_event.is_set():
                 if command_queue is not None:
                     try:
@@ -716,20 +831,16 @@ def serial_reader(port, data_queue, stop_event, command_queue=None,
 
 class LocalizerWindow(QtWidgets.QMainWindow):
 
-    def __init__(self, data_queue, stop_event, trigger_command_queue=None,
-                 device_status_queue=None):
+    def __init__(self, data_queue, stop_event):
         super().__init__()
 
         self.data_queue = data_queue
         self.stop_event = stop_event
-        if trigger_command_queue is None:
-            trigger_command_queue = queue.Queue(maxsize=1)
-        if device_status_queue is None:
-            device_status_queue = queue.Queue(maxsize=8)
-        self.trigger_command_queue = trigger_command_queue
-        self.device_status_queue = device_status_queue
+        self.stream_trigger = StreamTrigger(
+            threshold_v=TRIGGER_THRESHOLD_V
+        )
 
-        self.setWindowTitle("AD7606 Piezo Impact Localizer - 100 kSPS Burst")
+        self.setWindowTitle("AD7606 Piezo Impact Localizer - 10 kSPS")
         self.resize(1450, 860)
 
         # ---- Live-tunable parameters --------------------------------------
@@ -778,7 +889,8 @@ class LocalizerWindow(QtWidgets.QMainWindow):
 
         controls.addSpacing(18)
         info_label = QtWidgets.QLabel(
-            f"100 kSPS burst | {WINDOW_SAMPLES} samples | TDOA: cross-correlation"
+            f"10 kSPS stream | {WINDOW_SAMPLES} samples/capture | "
+            f"TDOA: cross-correlation"
         )
         controls.addWidget(info_label)
 
@@ -788,7 +900,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         controls.addWidget(self.clear_button)
 
         controls.addStretch(1)
-        self.connection_label = QtWidgets.QLabel("Waiting for triggered burst...")
+        self.connection_label = QtWidgets.QLabel("Waiting for ADC stream...")
         controls.addWidget(self.connection_label)
 
         root.addLayout(controls)
@@ -803,22 +915,22 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         self.trigger_threshold_spin.setSingleStep(0.5)
         self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
         self.trigger_threshold_spin.setToolTip(
-            "Firmware trigger level, sent to the device over serial. "
-            "Raise it if noise triggers continuously. Requires the updated "
-            "PiezoDrawing firmware."
+            "Software trigger level on the 10 kSPS stream, using the "
+            "high-passed signal. Raise it if noise triggers continuously; "
+            "lower it if light taps are missed."
         )
         self.trigger_threshold_spin.valueChanged.connect(
-            self._queue_trigger_threshold
+            self._on_trigger_threshold_changed
         )
         trigger_controls.addWidget(self.trigger_threshold_spin)
 
-        self.trigger_threshold_status = QtWidgets.QLabel(
-            "Hardware setting lasts until restart; updated firmware required."
-        )
+        self.trigger_threshold_status = QtWidgets.QLabel("")
         trigger_controls.addWidget(self.trigger_threshold_status)
         trigger_controls.addStretch(1)
         root.addLayout(trigger_controls)
-        self._queue_trigger_threshold(self.trigger_threshold_spin.value())
+        self._on_trigger_threshold_changed(
+            self.trigger_threshold_spin.value()
+        )
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
@@ -837,7 +949,9 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
 
         right_layout.addWidget(
-            QtWidgets.QLabel("Last captured burst (pre-trigger baseline removed)")
+            QtWidgets.QLabel(
+                "Last captured impact (pre-trigger baseline removed)"
+            )
         )
         self.event_plot = pg.PlotWidget()
         self.event_plot.setLabel("bottom", "Time relative to trigger (ms)")
@@ -889,18 +1003,11 @@ class LocalizerWindow(QtWidgets.QMainWindow):
     def _on_speed_changed(self, value):
         self.wave_speed_mps = float(value)
 
-    def _queue_trigger_threshold(self, threshold_mv):
-        command = f"TRIG:{threshold_mv:.1f}\n".encode("ascii")
-        try:
-            self.trigger_command_queue.put_nowait(command)
-        except queue.Full:
-            try:
-                self.trigger_command_queue.get_nowait()
-            except queue.Empty:
-                pass
-            self.trigger_command_queue.put_nowait(command)
+    def _on_trigger_threshold_changed(self, threshold_mv):
+        self.stream_trigger.set_threshold_mv(threshold_mv)
         self.trigger_threshold_status.setText(
-            f"Trigger command queued: {threshold_mv:.1f} mV; waiting for device."
+            f"Software trigger on PC stream: {threshold_mv:.1f} mV "
+            "(updates immediately)."
         )
 
     def _clear_result(self):
@@ -911,23 +1018,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------- streaming
 
     def _on_timer(self):
-        """Drain incoming status lines and burst packets."""
-        while True:
-            try:
-                status = self.device_status_queue.get_nowait()
-            except queue.Empty:
-                break
-            if status.startswith("TRIG_OK:"):
-                threshold = status.partition(":")[2]
-                self.trigger_threshold_status.setText(
-                    f"Device trigger confirmed: {threshold} mV."
-                )
-            else:
-                self.trigger_threshold_status.setText(
-                    f"Device rejected trigger setting: "
-                    f"{status.partition(':')[2]}"
-                )
-
+        """Drain the incoming 10 kSPS stream and process completed captures."""
         while True:
             try:
                 _first_sample, samples = self.data_queue.get_nowait()
@@ -938,23 +1029,21 @@ class LocalizerWindow(QtWidgets.QMainWindow):
             volts = samples.astype(np.float64) * (
                 ADC_RANGE_VOLTS / 32768.0
             )
-            # Firmware sends raw samples; remove baseline from the 6 ms
-            # pre-trigger portion before timing and display.
-            window = remove_dc_window(volts, PRE_SAMPLES)
-            self._finish_event(window)
+            for window in self.stream_trigger.process(volts):
+                window = remove_dc_window(window, PRE_SAMPLES)
+                self._finish_event(window)
 
         if self.stop_event.is_set():
             self.connection_label.setText("Serial reader stopped")
         elif self.last_packet_time == 0.0:
-            self.connection_label.setText("Waiting for triggered burst...")
+            self.connection_label.setText("Waiting for ADC stream...")
         elif time.time() - self.last_packet_time < 2.0:
             self.connection_label.setText(
-                f"Bursts received: {self.event_count} | 100 kSPS | "
-                f"{WINDOW_SAMPLES} samples/window"
+                f"10 kSPS stream live | impacts: {self.event_count}"
             )
         else:
             self.connection_label.setText(
-                f"Ready - waiting for tap | bursts: {self.event_count}"
+                f"Ready - waiting for tap | impacts: {self.event_count}"
             )
 
     # ------------------------------------------------------------- event math
@@ -1201,7 +1290,7 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         )
         lines.append(
             f"Wave speed: {event_info['wave_speed']:.1f} m/s  |  "
-            f"Capture: {event_info['sample_rate'] / 1000.0:.0f} kSPS burst"
+            f"Capture: {event_info['sample_rate'] / 1000.0:.0f} kSPS stream"
         )
         lines.append("")
         lines.append("Channel arrivals (measured, relative to trigger):")
@@ -1335,31 +1424,18 @@ class LocalizerWindow(QtWidgets.QMainWindow):
 def main():
     port = sys.argv[1] if len(sys.argv) > 1 else choose_port()
 
-    data_queue = queue.Queue(maxsize=32)
-    trigger_command_queue = queue.Queue(maxsize=1)
-    device_status_queue = queue.Queue(maxsize=8)
+    data_queue = queue.Queue(maxsize=64)
     stop_event = threading.Event()
 
     reader = threading.Thread(
         target=serial_reader,
-        args=(
-            port,
-            data_queue,
-            stop_event,
-            trigger_command_queue,
-            device_status_queue,
-        ),
+        args=(port, data_queue, stop_event),
         daemon=True,
     )
     reader.start()
 
     app = QtWidgets.QApplication(sys.argv)
-    window = LocalizerWindow(
-        data_queue,
-        stop_event,
-        trigger_command_queue,
-        device_status_queue,
-    )
+    window = LocalizerWindow(data_queue, stop_event)
     window.show()
 
     try:

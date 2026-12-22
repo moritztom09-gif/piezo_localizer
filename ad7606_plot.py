@@ -1,10 +1,9 @@
 """
-AD7606 live waveform viewer.
+AD7606 live waveform viewer (10 kSPS continuous stream).
 
-The firmware samples at 100 kSPS. This viewer asks the firmware for continuous
-waveforms with "MODE:STREAM\\n" and displays the newest window of all four
-channels on four linked plots. The firmware decimates 2:1 (50 kSPS display
-rate) and sends AD76 packets of 512 samples, keeping USB bandwidth manageable.
+The firmware streams continuous 10 kSPS ADC packets of 16 samples. This viewer
+appends them to a rolling buffer and displays the newest window on four linked
+plots.
 
 Controls in the status bar:
   - Remove DC per channel: subtract each channel's mean over the visible window.
@@ -26,14 +25,11 @@ from pyqtgraph.Qt import QtWidgets, QtCore
 
 # ---------------- CONFIGURATION ----------------
 
-ADC_SAMPLE_RATE = 100000
-STREAM_DECIMATION = 2  # keep in sync with PiezoDrawing.ino
-DISPLAY_SAMPLE_RATE = ADC_SAMPLE_RATE // STREAM_DECIMATION
-DISPLAY_WINDOW_S = 0.10
-DISPLAY_SAMPLES = int(round(DISPLAY_WINDOW_S * DISPLAY_SAMPLE_RATE))
+ADC_SAMPLE_RATE = 10000
+DISPLAY_WINDOW_S = 0.50
+DISPLAY_SAMPLES = int(round(DISPLAY_WINDOW_S * ADC_SAMPLE_RATE))
 
 ADC_RANGE_VOLTS = 5.0
-STREAM_COMMAND = b"MODE:STREAM\n"
 
 # Subtract each channel's mean over the visible window so all traces sit at 0 V.
 # Uncheck the box in the status bar to see the raw ADC voltages again.
@@ -43,7 +39,7 @@ MAGIC = b"AD76"
 HEADER_SIZE = 10
 MAX_FRAMES_PER_PACKET = 20000
 
-data_queue = queue.Queue(maxsize=32)
+data_queue = queue.Queue(maxsize=64)
 running = True
 
 
@@ -65,7 +61,7 @@ def choose_port():
 
 # ---------------- DATA READER ----------------
 
-def serial_reader(port, command_queue=None):
+def serial_reader(port):
     global running
 
     buffer = bytearray()
@@ -75,18 +71,10 @@ def serial_reader(port, command_queue=None):
     try:
         with serial.Serial(port, 115200, timeout=0.1) as ser:
             print(f"Connected to {port}")
-            print("Waiting for waveform stream...")
+            print("Waiting for 10 kSPS ADC stream...")
 
             while running:
-                if command_queue is not None:
-                    try:
-                        command = command_queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                    else:
-                        ser.write(command)
-
-                chunk = ser.read(4096)
+                chunk = ser.read(1024)
 
                 if chunk:
                     buffer.extend(chunk)
@@ -95,18 +83,6 @@ def serial_reader(port, command_queue=None):
 
                     if buffer[:4] != MAGIC:
                         pos = buffer.find(MAGIC)
-                        newline = buffer.find(b"\n")
-
-                        # Drop ASCII status/startup lines without treating them
-                        # as waveform samples.
-                        if newline >= 0 and (pos < 0 or newline < pos):
-                            line = bytes(buffer[:newline]).decode(
-                                "ascii", errors="replace"
-                            ).strip()
-                            del buffer[:newline + 1]
-                            if line.startswith(("ERROR", "MODE_ERROR")):
-                                print(line)
-                            continue
 
                         if pos < 0:
                             del buffer[:-3]
@@ -163,15 +139,10 @@ def serial_reader(port, command_queue=None):
 
 class PlotWindow(QtWidgets.QMainWindow):
 
-    def __init__(self, command_queue=None):
+    def __init__(self):
         super().__init__()
 
-        if command_queue is None:
-            command_queue = queue.Queue(maxsize=1)
-        self.command_queue = command_queue
-        self._queue_stream_command()
-
-        self.setWindowTitle("AD7606 Live Waveforms")
+        self.setWindowTitle("AD7606 Live Waveforms - 10 kSPS")
         self.resize(1150, 850)
 
         self.plot_widget = pg.GraphicsLayoutWidget()
@@ -186,7 +157,7 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.total_samples = 0
         self.last_packet_time = 0.0
 
-        self.status = QtWidgets.QLabel("Waiting for waveform data...")
+        self.status = QtWidgets.QLabel("Waiting for ADC stream...")
         self.statusBar().addWidget(self.status)
 
         self.y_range_checkbox = QtWidgets.QCheckBox("Manual Y range")
@@ -260,16 +231,6 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.timer.timeout.connect(self.update_plots)
         self.timer.start(33)
 
-    def _queue_stream_command(self):
-        try:
-            self.command_queue.put_nowait(STREAM_COMMAND)
-        except queue.Full:
-            try:
-                self.command_queue.get_nowait()
-            except queue.Empty:
-                pass
-            self.command_queue.put_nowait(STREAM_COMMAND)
-
     def _update_manual_controls(self):
         enabled = self.y_range_checkbox.isChecked()
         self.y_min_spin.setEnabled(enabled)
@@ -305,7 +266,7 @@ class PlotWindow(QtWidgets.QMainWindow):
         volts = self.buffer[-n:]
         time_s = (
             np.arange(n, dtype=np.float64) - (n - 1)
-        ) / float(DISPLAY_SAMPLE_RATE)
+        ) / float(ADC_SAMPLE_RATE)
 
         display = volts.copy()
         if self.dc_checkbox.isChecked():
@@ -348,7 +309,7 @@ class PlotWindow(QtWidgets.QMainWindow):
                 time_s[0], time_s[-1], padding=0
             )
         else:
-            half = 0.5 / float(DISPLAY_SAMPLE_RATE)
+            half = 0.5 / float(ADC_SAMPLE_RATE)
             self.plots[0].setXRange(
                 time_s[0] - half, time_s[0] + half, padding=0
             )
@@ -388,13 +349,12 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         if self.last_packet_time > 0 and elapsed < 2.0:
             self.status.setText(
-                f"Live waveforms | display: "
-                f"{DISPLAY_SAMPLE_RATE / 1000.0:.0f} kSPS | window: "
-                f"{DISPLAY_WINDOW_S * 1000.0:.0f} ms | "
+                f"Live waveforms | {ADC_SAMPLE_RATE / 1000.0:.0f} kSPS | "
+                f"window: {DISPLAY_WINDOW_S * 1000.0:.0f} ms | "
                 f"{self.total_samples:,} samples"
             )
         elif self.last_packet_time == 0:
-            self.status.setText("Waiting for waveform data...")
+            self.status.setText("Waiting for ADC stream...")
         else:
             self.status.setText(
                 "No waveform data - check device and port"
@@ -414,11 +374,10 @@ def main():
     global running
 
     port = sys.argv[1] if len(sys.argv) > 1 else choose_port()
-    command_queue = queue.Queue(maxsize=1)
 
     reader = threading.Thread(
         target=serial_reader,
-        args=(port, command_queue),
+        args=(port,),
         daemon=True
     )
 
@@ -426,7 +385,7 @@ def main():
 
     app = QtWidgets.QApplication(sys.argv)
 
-    window = PlotWindow(command_queue)
+    window = PlotWindow()
     window.show()
 
     try:
