@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build and firmware artifacts
+.pio/
+build/
+*.elf
+*.bin
+*.uf2
+*.hex
+*.map
+*.log
