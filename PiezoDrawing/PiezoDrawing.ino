@@ -14,7 +14,8 @@
 
   This protocol matches piezo_localizer.py, piezo_calibrate_speed.py and
   ad7606_plot.py at 100 kSPS burst mode. Keep the timing/window constants in
-  sync between this file and piezo_localizer.py.
+  sync between this file and piezo_localizer.py. The trigger threshold can be
+  changed over USB serial with "TRIG:<mV>\n" and resets to 3 mV on restart.
 
   Wiring (unchanged):
     D7/DOUTA -> GP0 (PIO input)

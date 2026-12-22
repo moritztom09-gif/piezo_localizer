@@ -573,7 +573,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
             )
             return
 
-        # Require a real signal on both channels, not just a noise match.
+        # Reject weak captures even when the arrival estimator finds a match.
         tap_threshold_v = self.tap_threshold_spin.value() / 1000.0
         if max(peaks) < tap_threshold_v:
             self.tap_status_label.setText(

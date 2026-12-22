@@ -171,7 +171,7 @@ HEADER_SIZE = 10
 # valid count up to this sanity limit.
 MAX_FRAMES_PER_PACKET = 20000
 
-# Firmware trigger threshold (compile-time in the .ino) and window.
+# Firmware trigger boot default (adjustable over serial) and window.
 TRIGGER_THRESHOLD_MV = 3.0
 TRIGGER_THRESHOLD_V = TRIGGER_THRESHOLD_MV / 1000.0
 
