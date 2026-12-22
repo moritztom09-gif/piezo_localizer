@@ -4,9 +4,12 @@
 ; clock (10 us = 100 kSPS):
 ;   - CONVST pulse, then a fixed 4.5 us wait (> max conversion time 4.2 us)
 ;   - read all four channels with 32 SCLK cycles at 12.5 MHz (2.56 us):
-;     DOUTA (GP0) carries V1/V2 and DOUTB (GP7) carries V3/V4 in parallel,
-;     so each SCLK cycle samples 8 GPIOs (GP0..GP7) with `in pins, 8`.
-;     The CPU deinterleaves A=bit0 and B=bit7 from each nibble.
+;     On the 8-channel AD7606, DOUTA (GP0) carries V1,V2 (then V3,V4) and
+;     DOUTB (GP7) carries V5,V6 (then V7,V8). The first 32 SCLK cycles
+;     therefore read V1,V2 on DOUTA and V5,V6 on DOUTB in parallel, which
+;     the firmware labels channels 1-4 (Piezo 1=V1, 2=V2, 3=V5, 4=V6).
+;     Each SCLK cycle samples 8 GPIOs (GP0..GP7) with `in pins, 8`;
+;     the CPU deinterleaves A=bit0 and B=bit7 from each nibble.
 ;   - pad the rest of the 10 us period
 ; No BUSY wait is needed: the read starts after the guaranteed conversion time
 ; and finishes before the next CONVST. SCLK idle state is high (SPI mode 2).
@@ -19,8 +22,8 @@
 ;                     sampled but ignored by the CPU unpacking.
 ;
 ; Each sample produces eight 32-bit words (autopush every 4 `in pins, 8`):
-;   word0..word3 = SCLK cycles 0..15  (V1 on DOUTA, V3 on DOUTB)
-;   word4..word7 = SCLK cycles 16..31 (V2 on DOUTA, V4 on DOUTB)
+;   word0..word3 = SCLK cycles 0..15  (V1 on DOUTA, V5 on DOUTB)
+;   word4..word7 = SCLK cycles 16..31 (V2 on DOUTA, V6 on DOUTB)
 
 .program ad7606_sampler
 .side_set 2

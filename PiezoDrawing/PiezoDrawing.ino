@@ -1,9 +1,13 @@
 /*
   AD7606 + RP2350 (Waveshare RP2350 Zero Mini) 100 kSPS continuous stream.
 
-  The PIO0 sampler generates CONVST/CS/SCLK and reads V1..V4 on DOUTA (GP0)
-  and DOUTB (GP7) in parallel at exactly 100 kSPS (fixed 1500-cycle period at
-  the 150 MHz PIO reference). 32 SCLK cycles per sample instead of 64.
+  The PIO0 sampler generates CONVST/CS/SCLK and reads DOUTA (GP0) and DOUTB
+  (GP7) in parallel at exactly 100 kSPS (fixed 1500-cycle period at the
+  150 MHz PIO reference). 32 SCLK cycles per sample instead of 64.
+  On the 8-channel AD7606 the first 32 SCLK cycles carry V1,V2 on DOUTA and
+  V5,V6 on DOUTB, so the analog inputs are wired as:
+    V1 = Piezo 1, V2 = Piezo 2, V5 = Piezo 3, V6 = Piezo 4
+    (V3, V4, V7, V8 unused -> tie to AGND/GND).
   DMA streams the PIO RX FIFO into a 32 KB RAM ring buffer.  The CPU copies
   each complete sample into 512-sample AD76 packets and writes them to USB
   serial continuously:
@@ -19,7 +23,7 @@
 
   Wiring (unchanged except DOUTB):
     D7/DOUTA -> GP0 (PIO input)
-    D8/DOUTB -> GP7 (PIO input, V3/V4 in parallel with V1/V2)
+    D8/DOUTB -> GP7 (PIO input, V5/V6 in parallel with DOUTA V1/V2)
     CS       -> GP1 (PIO side-set)
     RD/SCLK  -> GP2 (PIO side-set)
     CONVST   -> GP4 (PIO set pins)
