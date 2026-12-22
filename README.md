@@ -22,6 +22,9 @@ PIO + DMA and streams packets continuously over USB serial:
 - ±5 V range, no oversampling
 - PIO generates CONVST/CS/SCLK at exactly 100 kSPS (1500-cycle loop at the
   150 MHz PIO reference); no BUSY wait is needed
+- **Dual DOUT**: DOUTA (GP0) carries V1/V2 and DOUTB (GP7) carries V3/V4 in
+  parallel, so all four channels are read in 32 SCLK cycles instead of 64
+  (2.56 µs read instead of 5.12 µs at 12.5 MHz)
 - Continuous `AD76` packets, 512 samples per packet (~5.12 ms, ~400 KB/s):
   - `char magic[4]` = `AD76`
   - `uint32 firstSample`
@@ -52,6 +55,7 @@ The PC tools must match the firmware constants in `PiezoDrawing.ino`.
 ## Wiring
 
 - `D7/DOUTA` → `GP0`
+- `D8/DOUTB` → `GP7`
 - `CS` → `GP1`
 - `RD/SCLK` → `GP2`
 - `CONVST` → `GP4`
@@ -60,7 +64,8 @@ The PC tools must match the firmware constants in `PiezoDrawing.ino`.
 - `RANGE` → `GND` (±5 V)
 - `OS0/OS1/OS2` → `GND`
 - `5V` → `5V`, `GND` → `GND`
-- `D8/DOUTB` should be left unconnected in serial mode.
+- `GP3` is unused and driven low by the firmware (the PIO samples GP0–GP7
+  together; only GP0 and GP7 are data).
 
 ## Running the PC tools
 

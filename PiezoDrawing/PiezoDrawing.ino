@@ -1,9 +1,10 @@
 /*
   AD7606 + RP2350 (Waveshare RP2350 Zero Mini) 100 kSPS continuous stream.
 
-  The PIO0 sampler generates CONVST/CS/SCLK and reads V1..V4 on DOUTA at
-  exactly 100 kSPS (fixed 1500-cycle period at the 150 MHz PIO reference).
-  DMA streams the PIO RX FIFO into a 32 KB RAM ring buffer.  The CPU copies
+  The PIO0 sampler generates CONVST/CS/SCLK and reads V1..V4 on DOUTA (GP0)
+  and DOUTB (GP7) in parallel at exactly 100 kSPS (fixed 1500-cycle period at
+  the 150 MHz PIO reference). 32 SCLK cycles per sample instead of 64.
+  DMA streams the PIO RX FIFO into a 128 KB RAM ring buffer.  The CPU copies
   each complete sample into 512-sample AD76 packets and writes them to USB
   serial continuously:
 
@@ -16,14 +17,15 @@
 
   Keep SAMPLE_RATE and the packet layout in sync with piezo_localizer.py.
 
-  Wiring (unchanged):
+  Wiring (unchanged except DOUTB):
     D7/DOUTA -> GP0 (PIO input)
+    D8/DOUTB -> GP7 (PIO input, V3/V4 in parallel with V1/V2)
     CS       -> GP1 (PIO side-set)
     RD/SCLK  -> GP2 (PIO side-set)
     CONVST   -> GP4 (PIO set pins)
     BUSY     -> GP5 (not used by the fixed timing loop)
     RESET    -> GP6
-    RANGE    -> GND (-5 V to +5 V), OS0/1/2 -> GND, D8/DOUTB unconnected.
+    RANGE    -> GND (-5 V to +5 V), OS0/1/2 -> GND.
 
   NOTE: 100 kSPS is the verified-by-design target here. 150/200 kSPS need
   overlapping reads and are not enabled in this PIO program. Check timing with
@@ -45,6 +47,7 @@
 constexpr uint8_t PIN_MISO   = 0;   // DOUTA
 constexpr uint8_t PIN_CS     = 1;
 constexpr uint8_t PIN_SCLK   = 2;
+constexpr uint8_t PIN_DOUTB  = 7;   // D8 / DOUTB (V3/V4 in parallel with V1/V2)
 constexpr uint8_t PIN_CONVST = 4;
 constexpr uint8_t PIN_BUSY   = 5;   // input only / not used by PIO timing
 constexpr uint8_t PIN_RESET  = 6;
@@ -59,12 +62,13 @@ constexpr float    ADC_RANGE_VOLTS = 5.0f;
 // Payload is 512 * 8 + 10 = 4106 bytes (~400 KB/s).
 constexpr uint32_t STREAM_PACKET_SAMPLES = 512;
 
-// 32 KB DMA ring = 4096 samples at 2 uint32 words/sample = 40.96 ms.
+// 32 KB DMA ring -> now 8 words/sample (dual DOUT): 4096 samples
+// = 32768 words = 131072 bytes = 40.96 ms.
 constexpr uint32_t RING_SAMPLES = 4096;
-constexpr uint32_t RING_WORDS = RING_SAMPLES * 2;
-constexpr uint32_t RING_BYTES = RING_WORDS * 4;  // 32768
+constexpr uint32_t RING_WORDS = RING_SAMPLES * 8;
+constexpr uint32_t RING_BYTES = RING_WORDS * 4;  // 131072
 constexpr uint32_t RING_WORD_MASK = RING_WORDS - 1;
-constexpr uint32_t DMA_RING_BITS = 15;  // log2(32768 bytes)
+constexpr uint32_t DMA_RING_BITS = 17;  // log2(131072 bytes)
 
 struct __attribute__((packed)) PacketHeader {
   char magic[4];
@@ -143,6 +147,38 @@ static void sendStreamPacket(uint32_t first_sample, uint32_t count) {
                count * sizeof(Sample));
 }
 
+// ---------------- UNPACK ONE CHANNEL FROM THE DUAL-DOUT WORDS ---------------
+//
+// Each SCLK cycle samples GP0..GP7 as one byte: bit0 = DOUTA, bit7 = DOUTB
+// (the other bits are control pins and are ignored).  The PIO autopushes
+// every 4 bytes, so one sample is eight 32-bit words covering SCLK cycles
+// 0..31.  Four nibbles (one per word) form one 16-bit channel, MSB first.
+//
+// start_word = 0 for the first half (cycles 0..15), 4 for the second half
+// (cycles 16..31).
+
+static inline uint16_t extractChannel(const uint32_t words[8],
+                                      uint8_t start_word, bool doutb) {
+  uint16_t value = 0;
+  for (uint8_t i = 0; i < 4; i++) {
+    uint32_t w = words[start_word + i];
+    uint8_t nibble;
+    if (doutb) {
+      nibble = (uint8_t)((((w >> 31) & 1u) << 3) |
+                         (((w >> 23) & 1u) << 2) |
+                         (((w >> 15) & 1u) << 1) |
+                         (((w >> 7) & 1u)));
+    } else {
+      nibble = (uint8_t)((((w >> 24) & 1u) << 3) |
+                         (((w >> 16) & 1u) << 2) |
+                         (((w >> 8) & 1u) << 1) |
+                         (w & 1u));
+    }
+    value = (uint16_t)((value << 4) | nibble);
+  }
+  return value;
+}
+
 // ---------------- SETUP ----------------
 
 void setup() {
@@ -150,6 +186,8 @@ void setup() {
   pinMode(PIN_CONVST, OUTPUT);
   pinMode(PIN_RESET, OUTPUT);
   pinMode(PIN_BUSY, INPUT);
+  pinMode(3, OUTPUT);   // unused GP3: drive low so the 8-bit PIO read is quiet
+  digitalWrite(3, LOW);
 
   digitalWrite(PIN_CS, HIGH);
   digitalWrite(PIN_CONVST, LOW);
@@ -175,17 +213,21 @@ void setup() {
   adc_sm_offset = pio_add_program(adc_pio, &ad7606_sampler_program);
 
   pio_gpio_init(adc_pio, PIN_MISO);
+  pio_gpio_init(adc_pio, PIN_DOUTB);
   pio_gpio_init(adc_pio, PIN_CS);
   pio_gpio_init(adc_pio, PIN_SCLK);
   pio_gpio_init(adc_pio, PIN_CONVST);
 
-  // Bypass the 2-cycle input synchroniser for the 12.5 MHz DOUTA sampling.
-  hw_set_bits(&adc_pio->input_sync_bypass, 1u << PIN_MISO);
+  // Bypass the 2-cycle input synchroniser for the 12.5 MHz DOUTA/DOUTB
+  // sampling (GP0 and GP7).
+  hw_set_bits(&adc_pio->input_sync_bypass,
+              (1u << PIN_MISO) | (1u << PIN_DOUTB));
 
   // CS + SCLK are the two consecutive side-set pins GP1, GP2.
   pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_CS, 2, true);
   pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_CONVST, 1, true);
   pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_MISO, 1, false);
+  pio_sm_set_consecutive_pindirs(adc_pio, adc_sm, PIN_DOUTB, 1, false);
   pio_sm_set_pins_with_mask(
       adc_pio, adc_sm, (1u << PIN_CS) | (1u << PIN_SCLK),
       (1u << PIN_CS) | (1u << PIN_SCLK));  // idle CS high, SCLK high
@@ -209,7 +251,7 @@ void setup() {
 
   startSampling();
 
-  Serial.println("AD7606 ready: 100000 SPS continuous stream");
+  Serial.println("AD7606 ready: 100000 SPS continuous stream (dual DOUT)");
 }
 
 // ---------------- MAIN LOOP ----------------
@@ -232,10 +274,12 @@ void loop() {
     return;  // wait for the next sample (2 words)
   }
 
-  // Read one complete sample from the ring.
-  uint32_t word0 = dma_ring[read_word_index];
-  uint32_t word1 = dma_ring[(read_word_index + 1) & RING_WORD_MASK];
-  read_word_index = (read_word_index + 2) & RING_WORD_MASK;
+  // Read one complete sample from the ring (8 words in dual-DOUT mode).
+  uint32_t raw_words[8];
+  for (uint32_t i = 0; i < 8; i++) {
+    raw_words[i] = dma_ring[(read_word_index + i) & RING_WORD_MASK];
+  }
+  read_word_index = (read_word_index + 8) & RING_WORD_MASK;
 
   const uint32_t abs_index = (uint32_t)sample_index;
   sample_index++;
@@ -251,10 +295,10 @@ void loop() {
   }
 
   Sample s;
-  s.channel[0] = (int16_t)(word0 >> 16);    // V1 / Piezo 1
-  s.channel[1] = (int16_t)(word0 & 0xFFFF); // V2 / Piezo 2
-  s.channel[2] = (int16_t)(word1 >> 16);    // V3 / Piezo 3
-  s.channel[3] = (int16_t)(word1 & 0xFFFF); // V4 / Piezo 4
+  s.channel[0] = (int16_t)extractChannel(raw_words, 0, false);  // V1 / Piezo 1
+  s.channel[1] = (int16_t)extractChannel(raw_words, 4, false);  // V2 / Piezo 2
+  s.channel[2] = (int16_t)extractChannel(raw_words, 0, true);   // V3 / Piezo 3
+  s.channel[3] = (int16_t)extractChannel(raw_words, 4, true);   // V4 / Piezo 4
   stream_packet[stream_packet_count++] = s;
 
   if (stream_packet_count >= STREAM_PACKET_SAMPLES) {

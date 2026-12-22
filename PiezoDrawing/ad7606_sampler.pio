@@ -1,9 +1,12 @@
-﻿; Fixed-rate AD7606 sampler for 100 kSPS burst capture.
+; Fixed-rate AD7606 sampler for 100 kSPS continuous stream, dual DOUT.
 ;
 ; The loop period is EXACTLY 1500 PIO clock cycles at the 150 MHz reference
 ; clock (10 us = 100 kSPS):
 ;   - CONVST pulse, then a fixed 4.5 us wait (> max conversion time 4.2 us)
-;   - read four 16-bit channels on DOUTA, 64 SCLK cycles at 12.5 MHz (5.12 us)
+;   - read all four channels with 32 SCLK cycles at 12.5 MHz (2.56 us):
+;     DOUTA (GP0) carries V1/V2 and DOUTB (GP7) carries V3/V4 in parallel,
+;     so each SCLK cycle samples 8 GPIOs (GP0..GP7) with `in pins, 8`.
+;     The CPU deinterleaves A=bit0 and B=bit7 from each nibble.
 ;   - pad the rest of the 10 us period
 ; No BUSY wait is needed: the read starts after the guaranteed conversion time
 ; and finishes before the next CONVST. SCLK idle state is high (SPI mode 2).
@@ -11,14 +14,16 @@
 ; Pins:
 ;   side-set base GP1: bit 0 = CS, bit 1 = SCLK  (CS=active low, SCLK idle high)
 ;   set pins   GP4  : CONVST (active high pulse)
-;   in pins    GP0  : DOUTA / MISO
+;   in pins    GP0  : DOUTA / MISO (bit 0 of each sampled byte)
+;   in pins    GP7  : DOUTB (bit 7 of each sampled byte); GP1..GP6 are also
+;                     sampled but ignored by the CPU unpacking.
 ;
-; Two 32-bit words are autopushed per sample:
-;   word0 = (V1 << 16) | V2
-;   word1 = (V3 << 16) | V4
+; Each sample produces eight 32-bit words (autopush every 4 `in pins, 8`):
+;   word0..word3 = SCLK cycles 0..15  (V1 on DOUTA, V3 on DOUTB)
+;   word4..word7 = SCLK cycles 16..31 (V2 on DOUTA, V4 on DOUTB)
 
 .program ad7606_sampler
-.side_set 2 opt
+.side_set 2
 
 .wrap_target
     set pins, 1                 side 0b11   ; 1   CONVST high; CS high, SCLK high
@@ -33,31 +38,31 @@ wait_inner:
     jmp x-- wait_inner          side 0b11   ; 1   32 * 5 = 160 cycles
     jmp y-- wait_outer          side 0b11   ; 1   4 outer passes = 648 cycles
 
-    nop [3]                     side 0b11   ; 5 * 4 = 20 cycles
-    nop [3]                     side 0b11
-    nop [3]                     side 0b11
-    nop [3]                     side 0b11
-    nop [3]                     side 0b11   ; total since CONVST = 675 cycles (4.5 us)
+    nop [7]                     side 0b11   ; 8
+    nop [7]                     side 0b11   ; 8
+    nop [3]                     side 0b11   ; 4   total 675 cycles (4.5 us)
 
-    set x, 31                   side 0b10   ; 1   CS low, SCLK high
-    nop [3]                     side 0b10   ; 4
-    nop [1]                     side 0b10   ; 2   CS setup 7 cycles
-    set y, 1                    side 0b10   ; 1   2 words (y = 1 -> 2 passes)
+    set x, 15                   side 0b10   ; 1   CS low, SCLK high
+    nop [5]                     side 0b10   ; 6   CS setup
+    set y, 1                    side 0b10   ; 1   2 halves (y = 1 -> 2 passes)
 
 word_loop:
-    set x, 31                   side 0b10   ; 1   32 bits per word
+    set x, 15                   side 0b10   ; 1   16 SCLK cycles per half
 bit_loop:
     nop [1]                     side 0b00   ; 2   SCLK low
-    in pins, 1 [1]              side 0b00   ; 2   sample DOUTA while SCLK low
-    nop                         side 0b00   ; 1
-    nop [3]                     side 0b10   ; 4   SCLK high
+    in pins, 8 [1]              side 0b00   ; 2   sample GP0..GP7 while SCLK low
+    nop [4]                     side 0b10   ; 5   SCLK high
     jmp x-- bit_loop [2]        side 0b10   ; 3   total 12 cycles/bit = 12.5 MHz
-    jmp y-- word_loop           side 0b10   ; 1   next 32-bit word (autopush 32)
+    jmp y-- word_loop           side 0b10   ; 1   next half (autopush every 4 ins)
 
     nop [2]                     side 0b11   ; 3   CS high, SCLK high
-    set y, 7                    side 0b11   ; 1   pad: 1 + 8*5 + 1 = 42 cycles
-pad_loop:
+    nop [7]                     side 0b11   ; 8   pad
+    set y, 7                    side 0b11   ; 1   8 outer * 52 + 10 = 426 cycles
+pad_outer:
+    set x, 9                    side 0b11   ; 1
+pad_inner:
     nop [3]                     side 0b11   ; 4
-    jmp y-- pad_loop            side 0b11   ; 1
+    jmp x-- pad_inner           side 0b11   ; 1   10 inner * 5 = 50 cycles
+    jmp y-- pad_outer           side 0b11   ; 1   8 outer * (1 + 50 + 1) = 416
     nop                         side 0b11   ; 1
 .wrap
