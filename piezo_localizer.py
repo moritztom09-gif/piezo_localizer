@@ -716,11 +716,18 @@ def serial_reader(port, data_queue, stop_event, command_queue=None,
 
 class LocalizerWindow(QtWidgets.QMainWindow):
 
-    def __init__(self, data_queue, stop_event):
+    def __init__(self, data_queue, stop_event, trigger_command_queue=None,
+                 device_status_queue=None):
         super().__init__()
 
         self.data_queue = data_queue
         self.stop_event = stop_event
+        if trigger_command_queue is None:
+            trigger_command_queue = queue.Queue(maxsize=1)
+        if device_status_queue is None:
+            device_status_queue = queue.Queue(maxsize=8)
+        self.trigger_command_queue = trigger_command_queue
+        self.device_status_queue = device_status_queue
 
         self.setWindowTitle("AD7606 Piezo Impact Localizer - 100 kSPS Burst")
         self.resize(1450, 860)
@@ -785,6 +792,33 @@ class LocalizerWindow(QtWidgets.QMainWindow):
         controls.addWidget(self.connection_label)
 
         root.addLayout(controls)
+
+        trigger_controls = QtWidgets.QHBoxLayout()
+        trigger_controls.addWidget(QtWidgets.QLabel("Trigger point (mV):"))
+        self.trigger_threshold_spin = QtWidgets.QDoubleSpinBox()
+        self.trigger_threshold_spin.setRange(
+            0.1, ADC_RANGE_VOLTS * 1000.0
+        )
+        self.trigger_threshold_spin.setDecimals(1)
+        self.trigger_threshold_spin.setSingleStep(0.5)
+        self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
+        self.trigger_threshold_spin.setToolTip(
+            "Firmware trigger level, sent to the device over serial. "
+            "Raise it if noise triggers continuously. Requires the updated "
+            "PiezoDrawing firmware."
+        )
+        self.trigger_threshold_spin.valueChanged.connect(
+            self._queue_trigger_threshold
+        )
+        trigger_controls.addWidget(self.trigger_threshold_spin)
+
+        self.trigger_threshold_status = QtWidgets.QLabel(
+            "Hardware setting lasts until restart; updated firmware required."
+        )
+        trigger_controls.addWidget(self.trigger_threshold_status)
+        trigger_controls.addStretch(1)
+        root.addLayout(trigger_controls)
+        self._queue_trigger_threshold(self.trigger_threshold_spin.value())
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
 
@@ -855,6 +889,20 @@ class LocalizerWindow(QtWidgets.QMainWindow):
     def _on_speed_changed(self, value):
         self.wave_speed_mps = float(value)
 
+    def _queue_trigger_threshold(self, threshold_mv):
+        command = f"TRIG:{threshold_mv:.1f}\n".encode("ascii")
+        try:
+            self.trigger_command_queue.put_nowait(command)
+        except queue.Full:
+            try:
+                self.trigger_command_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self.trigger_command_queue.put_nowait(command)
+        self.trigger_threshold_status.setText(
+            f"Trigger command queued: {threshold_mv:.1f} mV; waiting for device."
+        )
+
     def _clear_result(self):
         self.event_plot.clear()
         self.result_text.clear()
@@ -863,7 +911,23 @@ class LocalizerWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------- streaming
 
     def _on_timer(self):
-        """Drain incoming burst packets and process each complete window."""
+        """Drain incoming status lines and burst packets."""
+        while True:
+            try:
+                status = self.device_status_queue.get_nowait()
+            except queue.Empty:
+                break
+            if status.startswith("TRIG_OK:"):
+                threshold = status.partition(":")[2]
+                self.trigger_threshold_status.setText(
+                    f"Device trigger confirmed: {threshold} mV."
+                )
+            else:
+                self.trigger_threshold_status.setText(
+                    f"Device rejected trigger setting: "
+                    f"{status.partition(':')[2]}"
+                )
+
         while True:
             try:
                 _first_sample, samples = self.data_queue.get_nowait()
@@ -1273,17 +1337,30 @@ def main():
     port = sys.argv[1] if len(sys.argv) > 1 else choose_port()
 
     data_queue = queue.Queue(maxsize=32)
+    trigger_command_queue = queue.Queue(maxsize=1)
+    device_status_queue = queue.Queue(maxsize=8)
     stop_event = threading.Event()
 
     reader = threading.Thread(
         target=serial_reader,
-        args=(port, data_queue, stop_event),
+        args=(
+            port,
+            data_queue,
+            stop_event,
+            trigger_command_queue,
+            device_status_queue,
+        ),
         daemon=True,
     )
     reader.start()
 
     app = QtWidgets.QApplication(sys.argv)
-    window = LocalizerWindow(data_queue, stop_event)
+    window = LocalizerWindow(
+        data_queue,
+        stop_event,
+        trigger_command_queue,
+        device_status_queue,
+    )
     window.show()
 
     try:

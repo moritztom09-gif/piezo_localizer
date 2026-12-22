@@ -30,6 +30,7 @@ ADC_RANGE_VOLTS = 5.0
 PRE_TRIGGER_S = 0.006
 PRE_SAMPLES = 600
 WINDOW_SAMPLES = 3600
+TRIGGER_THRESHOLD_MV = 3.0
 
 # Subtract each channel's mean over the visible burst so all traces sit at 0 V.
 # Uncheck the box in the status bar to see the raw ADC voltages again.
@@ -61,7 +62,7 @@ def choose_port():
 
 # ---------------- DATA READER ----------------
 
-def serial_reader(port):
+def serial_reader(port, command_queue=None):
     global running
 
     buffer = bytearray()
@@ -72,6 +73,14 @@ def serial_reader(port):
             print("Waiting for triggered ADC bursts...")
 
             while running:
+                if command_queue is not None:
+                    try:
+                        command = command_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    else:
+                        ser.write(command)
+
                 chunk = ser.read(4096)
 
                 if chunk:
@@ -138,8 +147,12 @@ def serial_reader(port):
 
 class PlotWindow(QtWidgets.QMainWindow):
 
-    def __init__(self):
+    def __init__(self, command_queue=None):
         super().__init__()
+
+        if command_queue is None:
+            command_queue = queue.Queue(maxsize=1)
+        self.trigger_command_queue = command_queue
 
         self.setWindowTitle("AD7606 Burst Viewer - 100 kSPS")
         self.resize(1150, 850)
@@ -157,6 +170,27 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         self.status = QtWidgets.QLabel("Waiting for triggered burst...")
         self.statusBar().addWidget(self.status)
+
+        self.trigger_label = QtWidgets.QLabel("Trigger (mV):")
+        self.statusBar().addPermanentWidget(self.trigger_label)
+
+        self.trigger_threshold_spin = QtWidgets.QDoubleSpinBox()
+        self.trigger_threshold_spin.setRange(
+            0.1, ADC_RANGE_VOLTS * 1000.0
+        )
+        self.trigger_threshold_spin.setDecimals(1)
+        self.trigger_threshold_spin.setSingleStep(0.5)
+        self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
+        self.trigger_threshold_spin.setToolTip(
+            "Firmware trigger level, sent to the device over serial. "
+            "Raise it if noise triggers continuously. Requires the updated "
+            "PiezoDrawing firmware."
+        )
+        self.trigger_threshold_spin.valueChanged.connect(
+            self._queue_trigger_threshold
+        )
+        self.statusBar().addPermanentWidget(self.trigger_threshold_spin)
+        self._queue_trigger_threshold(self.trigger_threshold_spin.value())
 
         self.y_range_checkbox = QtWidgets.QCheckBox("Manual Y range")
         self.y_range_checkbox.setChecked(False)
@@ -228,6 +262,17 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer()
         self.timer.timeout.connect(self.update_plots)
         self.timer.start(33)
+
+    def _queue_trigger_threshold(self, threshold_mv):
+        command = f"TRIG:{threshold_mv:.1f}\n".encode("ascii")
+        try:
+            self.trigger_command_queue.put_nowait(command)
+        except queue.Full:
+            try:
+                self.trigger_command_queue.get_nowait()
+            except queue.Empty:
+                pass
+            self.trigger_command_queue.put_nowait(command)
 
     def _update_manual_controls(self):
         enabled = self.y_range_checkbox.isChecked()
@@ -347,10 +392,11 @@ def main():
     global running
 
     port = sys.argv[1] if len(sys.argv) > 1 else choose_port()
+    trigger_command_queue = queue.Queue(maxsize=1)
 
     reader = threading.Thread(
         target=serial_reader,
-        args=(port,),
+        args=(port, trigger_command_queue),
         daemon=True
     )
 
@@ -358,7 +404,7 @@ def main():
 
     app = QtWidgets.QApplication(sys.argv)
 
-    window = PlotWindow()
+    window = PlotWindow(trigger_command_queue)
     window.show()
 
     try:

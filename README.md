@@ -20,7 +20,12 @@ The firmware samples four AD7606 channels in serial mode at **100 kSPS**:
 
 - ±5 V range, no oversampling
 - 6 ms pre-trigger + 30 ms post-trigger = 3600 samples per burst
-- 3 mV high-pass trigger threshold
+- High-pass trigger with an adjustable trigger point (default 3 mV, sent with
+  `TRIG:<mV>\n`; firmware replies `TRIG_OK:<mV>` or `TRIG_ERROR:...`)
+- After a burst the firmware waits a 120 ms holdoff and then 30 ms of quiet
+  before re-arming, so one physical tap normally produces one burst
+- A trigger needs 3 threshold crossings within an 80 µs window to reject
+  isolated noise spikes
 - One `AD76` packet per triggered burst:
   - `char magic[4]` = `AD76`
   - `uint32 firstSample`
@@ -58,14 +63,20 @@ python piezo_calibrate_speed.py COM5
 python piezo_localizer.py COM5
 ```
 
-The port can be omitted to choose interactively.
+The port can be omitted to choose interactively. All three tools have a
+**Trigger point (mV)** control that sends the new level to the firmware. If
+bursts fill the display immediately without a tap, raise the trigger point
+until the stream stops; if a tap is missed, lower it. The firmware default is
+3 mV and resets on restart.
 
 ## Calibration
 
-1. Flash the current firmware.
+1. Flash the current firmware (required for the serial trigger command and
+   one-burst-per-tap re-arm behavior).
 2. Open `piezo_calibrate_speed.py`.
 3. Enter tap positions, select the other sensor, and click **Start / Reset**.
-4. Tap the requested number of times at each position.
+4. Set **Count tap from peak (mV)** and **Trigger point (mV)** as needed; tap
+   the requested number of times at each position.
 5. Click **Done - Fit speed**.
 6. Copy the printed calibration block and paste it over the matching block in
    `piezo_localizer.py`.

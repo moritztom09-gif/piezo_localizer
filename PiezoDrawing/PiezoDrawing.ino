@@ -16,6 +16,10 @@
   ad7606_plot.py at 100 kSPS burst mode. Keep the timing/window constants in
   sync between this file and piezo_localizer.py. The trigger threshold can be
   changed over USB serial with "TRIG:<mV>\n" and resets to 3 mV on restart.
+  After a burst, the firmware waits out a holdoff/ring-down period and requires
+  a quiet interval before re-arming, so one tap produces one burst. A trigger
+  also needs several threshold crossings in a short window to reject isolated
+  noise spikes.
 
   Wiring (unchanged):
     D7/DOUTA -> GP0 (PIO input)
@@ -68,6 +72,18 @@ static float trigger_threshold_counts =
     trigger_threshold_mv * 0.001f * 32768.0f / ADC_RANGE_VOLTS;
 static char serial_command[32];
 static size_t serial_command_length = 0;
+
+// After every burst (and at startup) ignore triggers while the tap rings down,
+// then require a continuous quiet interval before re-arming. This prevents one
+// physical tap from producing a chain of bursts.
+constexpr uint32_t REARM_HOLD_SAMPLES = 12000;   // 120 ms at 100 kSPS
+constexpr uint32_t REARM_QUIET_SAMPLES = 3000;   // 30 ms below threshold
+
+// Reject isolated noise spikes: require several samples above threshold inside
+// a short sliding window before accepting a trigger.
+constexpr uint32_t TRIGGER_HIT_WINDOW = 8;       // 80 us at 100 kSPS
+constexpr uint32_t TRIGGER_HITS_REQUIRED = 3;
+constexpr uint32_t TRIGGER_HIT_MASK = (1u << TRIGGER_HIT_WINDOW) - 1u;
 
 // High-pass used only for the firmware trigger detector (same idea as the PC:
 // baseline += alpha * (x - baseline); hp = x - baseline).
@@ -303,6 +319,9 @@ void loop() {
   static uint64_t sample_index = 0;
   static bool triggered = false;
   static uint64_t trigger_index = 0;
+  static bool armed = false;
+  static uint32_t quiet_samples = 0;
+  static uint32_t hit_history = 0;
 
   static bool running = false;
 
@@ -312,6 +331,9 @@ void loop() {
     sample_index = 0;
     triggered = false;
     trigger_index = 0;
+    armed = false;
+    quiet_samples = 0;
+    hit_history = 0;
     startSampling();
     running = true;
   }
@@ -350,16 +372,35 @@ void loop() {
     hp[ch] = raw[ch] - baseline[ch];
   }
 
-  // Arm only after the pre-trigger history is available.
-  if (!triggered && sample_index >= PRE_SAMPLES) {
-    float peak = fabsf(hp[0]);
-    for (int ch = 1; ch < 4; ch++) {
-      float a = fabsf(hp[ch]);
-      if (a > peak) peak = a;
-    }
-    if (peak >= trigger_threshold_counts) {
-      triggered = true;
-      trigger_index = sample_index;
+  float peak = fabsf(hp[0]);
+  for (int ch = 1; ch < 4; ch++) {
+    float a = fabsf(hp[ch]);
+    if (a > peak) peak = a;
+  }
+
+  if (!triggered) {
+    if (!armed) {
+      // Wait out the post-burst/startup holdoff, then require the signal to
+      // stay below the trigger level for REARM_QUIET_SAMPLES before arming.
+      if (sample_index >= REARM_HOLD_SAMPLES) {
+        if (peak < trigger_threshold_counts) {
+          if (quiet_samples < REARM_QUIET_SAMPLES) quiet_samples++;
+        } else {
+          quiet_samples = 0;
+        }
+        if (quiet_samples >= REARM_QUIET_SAMPLES) {
+          armed = true;
+          hit_history = 0;
+        }
+      }
+    } else if (sample_index >= PRE_SAMPLES) {
+      const uint32_t hit =
+          (peak >= trigger_threshold_counts) ? 1u : 0u;
+      hit_history = ((hit_history << 1) | hit) & TRIGGER_HIT_MASK;
+      if (__builtin_popcount(hit_history) >= TRIGGER_HITS_REQUIRED) {
+        triggered = true;
+        trigger_index = sample_index;
+      }
     }
   }
 

@@ -352,7 +352,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
         threshold_controls.addWidget(self.tap_threshold_spin)
 
         threshold_controls.addSpacing(12)
-        threshold_controls.addWidget(QtWidgets.QLabel("Device trigger (mV):"))
+        threshold_controls.addWidget(QtWidgets.QLabel("Trigger point (mV):"))
         self.trigger_threshold_spin = QtWidgets.QDoubleSpinBox()
         self.trigger_threshold_spin.setRange(
             0.1, ADC_RANGE_VOLTS * 1000.0
@@ -512,7 +512,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
             if status.startswith("TRIG_OK:"):
                 threshold = status.partition(":")[2]
                 self.trigger_threshold_status.setText(
-                    f"Device trigger confirmed: {threshold} mV."
+                    f"Trigger point confirmed: {threshold} mV."
                 )
             else:
                 self.trigger_threshold_status.setText(
@@ -736,7 +736,7 @@ class CalibrationWindow(QtWidgets.QMainWindow):
             f"Taps per position: {self.taps_per_position}",
             f"Minimum peak to count a tap: "
             f"{self.tap_threshold_spin.value():.1f} mV",
-            f"Device trigger threshold: "
+            f"Trigger point: "
             f"{self.trigger_threshold_spin.value():.1f} mV",
             f"Current WAVE_SPEED_MPS in localizer: {WAVE_SPEED_MPS:.2f} m/s",
             "",
