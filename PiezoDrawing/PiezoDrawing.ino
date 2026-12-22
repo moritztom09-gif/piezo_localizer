@@ -4,7 +4,7 @@
   The PIO0 sampler generates CONVST/CS/SCLK and reads V1..V4 on DOUTA (GP0)
   and DOUTB (GP7) in parallel at exactly 100 kSPS (fixed 1500-cycle period at
   the 150 MHz PIO reference). 32 SCLK cycles per sample instead of 64.
-  DMA streams the PIO RX FIFO into a 128 KB RAM ring buffer.  The CPU copies
+  DMA streams the PIO RX FIFO into a 32 KB RAM ring buffer.  The CPU copies
   each complete sample into 512-sample AD76 packets and writes them to USB
   serial continuously:
 
@@ -62,13 +62,14 @@ constexpr float    ADC_RANGE_VOLTS = 5.0f;
 // Payload is 512 * 8 + 10 = 4106 bytes (~400 KB/s).
 constexpr uint32_t STREAM_PACKET_SAMPLES = 512;
 
-// 32 KB DMA ring -> now 8 words/sample (dual DOUT): 4096 samples
-// = 32768 words = 131072 bytes = 40.96 ms.
-constexpr uint32_t RING_SAMPLES = 4096;
+// 32 KB DMA ring is the hardware maximum (RING_SIZE is 4 bits: 2^15 bytes).
+// 8 words/sample (dual DOUT) => 1024 samples = 8192 words = 32768 bytes
+// = 10.24 ms of buffering.
+constexpr uint32_t RING_SAMPLES = 1024;
 constexpr uint32_t RING_WORDS = RING_SAMPLES * 8;
-constexpr uint32_t RING_BYTES = RING_WORDS * 4;  // 131072
+constexpr uint32_t RING_BYTES = RING_WORDS * 4;  // 32768
 constexpr uint32_t RING_WORD_MASK = RING_WORDS - 1;
-constexpr uint32_t DMA_RING_BITS = 17;  // log2(131072 bytes)
+constexpr uint32_t DMA_RING_BITS = 15;  // log2(32768 bytes), max supported
 
 struct __attribute__((packed)) PacketHeader {
   char magic[4];
@@ -270,8 +271,8 @@ void loop() {
   uint32_t available_words =
       (write_word_index - read_word_index) & RING_WORD_MASK;
 
-  if (available_words < 2) {
-    return;  // wait for the next sample (2 words)
+  if (available_words < 8) {
+    return;  // wait for the next complete sample (8 words in dual-DOUT mode)
   }
 
   // Read one complete sample from the ring (8 words in dual-DOUT mode).
