@@ -1321,7 +1321,6 @@ class LocalizerWindow(QtWidgets.QMainWindow):
 
         text = "\n".join(lines)
         self.result_text.setPlainText(text)
-        print(text)
 
     def closeEvent(self, event):
         self.stop_event.set()
