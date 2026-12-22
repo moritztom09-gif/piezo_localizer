@@ -16,6 +16,10 @@
   ad7606_plot.py at 100 kSPS burst mode. Keep the timing/window constants in
   sync between this file and piezo_localizer.py. The trigger threshold can be
   changed over USB serial with "TRIG:<mV>\n" and resets to 3 mV on restart.
+  Sending "TRIG:<mV>\n" also selects triggered-burst mode. Sending
+  "MODE:STREAM\n" selects the continuous waveform stream used by
+  ad7606_plot.py; "MODE:BURST\n" returns to triggered bursts.
+
   After a burst, the firmware waits out a holdoff/ring-down period and requires
   a quiet interval before re-arming, so one tap produces one burst. A trigger
   also needs several threshold crossings in a short window to reject isolated
@@ -85,6 +89,20 @@ constexpr uint32_t TRIGGER_HIT_WINDOW = 8;       // 80 us at 100 kSPS
 constexpr uint32_t TRIGGER_HITS_REQUIRED = 3;
 constexpr uint32_t TRIGGER_HIT_MASK = (1u << TRIGGER_HIT_WINDOW) - 1u;
 
+// Continuous waveform mode (ad7606_plot.py). Samples are decimated 2:1 and
+// sent in AD76 packets of 512 samples (~10.24 ms per packet, 400 KB/s payload
+// before small headers). Keep STREAM_DECIMATION in sync with ad7606_plot.py.
+constexpr uint32_t STREAM_DECIMATION = 2;
+constexpr uint32_t STREAM_PACKET_SAMPLES = 512;
+static_assert((STREAM_DECIMATION & (STREAM_DECIMATION - 1u)) == 0,
+              "STREAM_DECIMATION must be a power of two");
+
+enum class AcquisitionMode : uint8_t {
+  BURST,
+  STREAM
+};
+static AcquisitionMode acquisition_mode = AcquisitionMode::BURST;
+
 // High-pass used only for the firmware trigger detector (same idea as the PC:
 // baseline += alpha * (x - baseline); hp = x - baseline).
 constexpr float HP_TAU_S = 0.05f;
@@ -113,6 +131,7 @@ struct __attribute__((packed)) Sample {
 // Written by DMA hardware, read by the CPU, so keep it volatile.
 alignas(RING_BYTES) static volatile uint32_t dma_ring[RING_WORDS];
 static Sample burst_window[WINDOW_SAMPLES];
+static Sample stream_packet[STREAM_PACKET_SAMPLES];
 
 static PIO adc_pio = pio0;
 static uint adc_sm = 0;
@@ -192,6 +211,18 @@ static void sendBurst(uint64_t window_start_index) {
   Serial.flush();
 }
 
+static void sendStreamPacket(uint32_t first_sample, uint32_t count) {
+  PacketHeader header = {
+      {'A', 'D', '7', '6'},
+      first_sample,
+      (uint16_t)count
+  };
+
+  Serial.write(reinterpret_cast<const uint8_t*>(&header), sizeof(header));
+  Serial.write(reinterpret_cast<const uint8_t*>(stream_packet),
+               count * sizeof(Sample));
+}
+
 static void handleSerialCommands() {
   while (Serial.available() > 0) {
     const char incoming = (char)Serial.read();
@@ -210,9 +241,18 @@ static void handleSerialCommands() {
           trigger_threshold_mv = requested_mv;
           trigger_threshold_counts =
               trigger_threshold_mv * 0.001f * 32768.0f / ADC_RANGE_VOLTS;
+          acquisition_mode = AcquisitionMode::BURST;
           Serial.print("TRIG_OK:");
           Serial.println(trigger_threshold_mv, 1);
         }
+      } else if (strcmp(serial_command, "MODE:STREAM") == 0) {
+        acquisition_mode = AcquisitionMode::STREAM;
+        Serial.println("MODE_OK:STREAM");
+      } else if (strcmp(serial_command, "MODE:BURST") == 0) {
+        acquisition_mode = AcquisitionMode::BURST;
+        Serial.println("MODE_OK:BURST");
+      } else if (strncmp(serial_command, "MODE:", 5) == 0) {
+        Serial.println("MODE_ERROR: expected MODE:STREAM or MODE:BURST");
       }
       serial_command_length = 0;
       continue;
@@ -305,7 +345,7 @@ void setup() {
   adc_dma_chan = dma_claim_unused_channel(true);
   ring_base_addr = (uint32_t)(uintptr_t)dma_ring;
 
-  Serial.println("AD7606 burst ready: 100000 SPS, 3600 samples/window");
+  Serial.println("AD7606 ready: 100000 SPS; MODE:STREAM for waveforms");
 }
 
 // ---------------- MAIN LOOP ----------------
@@ -322,8 +362,20 @@ void loop() {
   static bool armed = false;
   static uint32_t quiet_samples = 0;
   static uint32_t hit_history = 0;
+  static uint32_t stream_input_count = 0;
+  static uint32_t stream_packet_count = 0;
+  static uint32_t stream_packet_first_sample = 0;
 
   static bool running = false;
+  static AcquisitionMode active_mode = AcquisitionMode::BURST;
+
+  if (acquisition_mode != active_mode) {
+    if (running) {
+      stopSampling();
+      running = false;
+    }
+    active_mode = acquisition_mode;
+  }
 
   if (!running) {
     have_baseline = false;
@@ -334,6 +386,9 @@ void loop() {
     armed = false;
     quiet_samples = 0;
     hit_history = 0;
+    stream_input_count = 0;
+    stream_packet_count = 0;
+    stream_packet_first_sample = 0;
     startSampling();
     running = true;
   }
@@ -355,6 +410,41 @@ void loop() {
   uint32_t word1 = dma_ring[(read_word_index + 1) & RING_WORD_MASK];
   read_word_index = (read_word_index + 2) & RING_WORD_MASK;
 
+  // ---- Continuous waveform stream (ad7606_plot.py) ---------------------
+  if (active_mode == AcquisitionMode::STREAM) {
+    if (!Serial) {
+      // Host disconnected: fall back to burst mode so the next tool starts
+      // cleanly instead of leaving the device sending into an empty port.
+      acquisition_mode = AcquisitionMode::BURST;
+      return;
+    }
+
+    const bool keep_sample =
+        ((stream_input_count & (STREAM_DECIMATION - 1u)) == 0u);
+    stream_input_count++;
+
+    if (!keep_sample) {
+      return;
+    }
+
+    Sample s;
+    s.channel[0] = (int16_t)(word0 >> 16);
+    s.channel[1] = (int16_t)(word0 & 0xFFFF);
+    s.channel[2] = (int16_t)(word1 >> 16);
+    s.channel[3] = (int16_t)(word1 & 0xFFFF);
+    stream_packet[stream_packet_count++] = s;
+
+    if (stream_packet_count >= STREAM_PACKET_SAMPLES) {
+      if (Serial) {
+        sendStreamPacket(stream_packet_first_sample, stream_packet_count);
+      }
+      stream_packet_first_sample += stream_packet_count;
+      stream_packet_count = 0;
+    }
+    return;
+  }
+
+  // ---- Triggered burst mode (localizer / calibrator) -------------------
   float raw[4];
   raw[0] = (float)(int16_t)(word0 >> 16);
   raw[1] = (float)(int16_t)(word0 & 0xFFFF);

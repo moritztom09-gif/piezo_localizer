@@ -1,12 +1,13 @@
 """
-AD7606 live burst viewer for the 100 kSPS firmware.
+AD7606 live waveform viewer.
 
-Each triggered packet is one complete 36 ms window (6 ms pre-trigger, 30 ms
-post-trigger, 3600 samples at 100 kSPS). The viewer shows the most recent
-burst on four linked plots with a shared Y range.
+The firmware samples at 100 kSPS. This viewer asks the firmware for continuous
+waveforms with "MODE:STREAM\\n" and displays the newest window of all four
+channels on four linked plots. The firmware decimates 2:1 (50 kSPS display
+rate) and sends AD76 packets of 512 samples, keeping USB bandwidth manageable.
 
 Controls in the status bar:
-  - Remove DC per channel: subtract each channel's mean over the burst.
+  - Remove DC per channel: subtract each channel's mean over the visible window.
     Uncheck to show raw ADC voltages.
   - Manual Y range: lock all four plots to one common range entered in mV.
 """
@@ -25,14 +26,16 @@ from pyqtgraph.Qt import QtWidgets, QtCore
 
 # ---------------- CONFIGURATION ----------------
 
-SAMPLE_RATE = 100000
-ADC_RANGE_VOLTS = 5.0
-PRE_TRIGGER_S = 0.006
-PRE_SAMPLES = 600
-WINDOW_SAMPLES = 3600
-TRIGGER_THRESHOLD_MV = 3.0
+ADC_SAMPLE_RATE = 100000
+STREAM_DECIMATION = 2  # keep in sync with PiezoDrawing.ino
+DISPLAY_SAMPLE_RATE = ADC_SAMPLE_RATE // STREAM_DECIMATION
+DISPLAY_WINDOW_S = 0.10
+DISPLAY_SAMPLES = int(round(DISPLAY_WINDOW_S * DISPLAY_SAMPLE_RATE))
 
-# Subtract each channel's mean over the visible burst so all traces sit at 0 V.
+ADC_RANGE_VOLTS = 5.0
+STREAM_COMMAND = b"MODE:STREAM\n"
+
+# Subtract each channel's mean over the visible window so all traces sit at 0 V.
 # Uncheck the box in the status bar to see the raw ADC voltages again.
 REMOVE_DC_DEFAULT = True
 
@@ -66,11 +69,13 @@ def serial_reader(port, command_queue=None):
     global running
 
     buffer = bytearray()
+    header_struct = struct.Struct("<4sIH")
+    sample_dtype = np.dtype("<i2")
 
     try:
         with serial.Serial(port, 115200, timeout=0.1) as ser:
             print(f"Connected to {port}")
-            print("Waiting for triggered ADC bursts...")
+            print("Waiting for waveform stream...")
 
             while running:
                 if command_queue is not None:
@@ -88,9 +93,20 @@ def serial_reader(port, command_queue=None):
 
                 while len(buffer) >= HEADER_SIZE:
 
-                    # Find packet synchronization marker.
                     if buffer[:4] != MAGIC:
                         pos = buffer.find(MAGIC)
+                        newline = buffer.find(b"\n")
+
+                        # Drop ASCII status/startup lines without treating them
+                        # as waveform samples.
+                        if newline >= 0 and (pos < 0 or newline < pos):
+                            line = bytes(buffer[:newline]).decode(
+                                "ascii", errors="replace"
+                            ).strip()
+                            del buffer[:newline + 1]
+                            if line.startswith(("ERROR", "MODE_ERROR")):
+                                print(line)
+                            continue
 
                         if pos < 0:
                             del buffer[:-3]
@@ -101,8 +117,8 @@ def serial_reader(port, command_queue=None):
                     if len(buffer) < HEADER_SIZE:
                         break
 
-                    _magic, first_sample, count = struct.unpack_from(
-                        "<4sIH", buffer, 0
+                    _magic, first_sample, count = header_struct.unpack_from(
+                        buffer, 0
                     )
 
                     if count == 0 or count > MAX_FRAMES_PER_PACKET:
@@ -118,7 +134,7 @@ def serial_reader(port, command_queue=None):
                     del buffer[:packet_size]
 
                     samples = np.frombuffer(
-                        payload, dtype="<i2"
+                        payload, dtype=sample_dtype
                     ).reshape(count, 4).copy()
 
                     try:
@@ -126,7 +142,7 @@ def serial_reader(port, command_queue=None):
                             (first_sample, samples)
                         )
                     except queue.Full:
-                        # Discard oldest display burst if GUI falls behind.
+                        # Discard oldest data if the GUI falls behind.
                         try:
                             data_queue.get_nowait()
                         except queue.Empty:
@@ -152,9 +168,10 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         if command_queue is None:
             command_queue = queue.Queue(maxsize=1)
-        self.trigger_command_queue = command_queue
+        self.command_queue = command_queue
+        self._queue_stream_command()
 
-        self.setWindowTitle("AD7606 Burst Viewer - 100 kSPS")
+        self.setWindowTitle("AD7606 Live Waveforms")
         self.resize(1150, 850)
 
         self.plot_widget = pg.GraphicsLayoutWidget()
@@ -163,34 +180,14 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.plots = []
         self.curves = []
 
-        self.latest_volts = None
-        self.burst_count = 0
+        # Rolling voltage buffer, newest sample at the end.
+        self.buffer = np.zeros((DISPLAY_SAMPLES, 4), dtype=np.float32)
+        self.buffer_fill = 0
         self.total_samples = 0
         self.last_packet_time = 0.0
 
-        self.status = QtWidgets.QLabel("Waiting for triggered burst...")
+        self.status = QtWidgets.QLabel("Waiting for waveform data...")
         self.statusBar().addWidget(self.status)
-
-        self.trigger_label = QtWidgets.QLabel("Trigger (mV):")
-        self.statusBar().addPermanentWidget(self.trigger_label)
-
-        self.trigger_threshold_spin = QtWidgets.QDoubleSpinBox()
-        self.trigger_threshold_spin.setRange(
-            0.1, ADC_RANGE_VOLTS * 1000.0
-        )
-        self.trigger_threshold_spin.setDecimals(1)
-        self.trigger_threshold_spin.setSingleStep(0.5)
-        self.trigger_threshold_spin.setValue(TRIGGER_THRESHOLD_MV)
-        self.trigger_threshold_spin.setToolTip(
-            "Firmware trigger level, sent to the device over serial. "
-            "Raise it if noise triggers continuously. Requires the updated "
-            "PiezoDrawing firmware."
-        )
-        self.trigger_threshold_spin.valueChanged.connect(
-            self._queue_trigger_threshold
-        )
-        self.statusBar().addPermanentWidget(self.trigger_threshold_spin)
-        self._queue_trigger_threshold(self.trigger_threshold_spin.value())
 
         self.y_range_checkbox = QtWidgets.QCheckBox("Manual Y range")
         self.y_range_checkbox.setChecked(False)
@@ -223,7 +220,7 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.dc_checkbox = QtWidgets.QCheckBox("Remove DC per channel")
         self.dc_checkbox.setChecked(REMOVE_DC_DEFAULT)
         self.dc_checkbox.setToolTip(
-            "Subtract each channel's mean over the visible burst.\n"
+            "Subtract each channel's mean over the visible window.\n"
             "Uncheck to display raw ADC voltages."
         )
         self.statusBar().addPermanentWidget(self.dc_checkbox)
@@ -239,7 +236,7 @@ class PlotWindow(QtWidgets.QMainWindow):
 
             plot.setLabel("left", y_label, units="V")
             plot.setLabel(
-                "bottom", "Time relative to trigger", units="ms"
+                "bottom", "Time relative to now", units="s"
             )
             plot.showGrid(x=True, y=True, alpha=0.3)
 
@@ -263,16 +260,15 @@ class PlotWindow(QtWidgets.QMainWindow):
         self.timer.timeout.connect(self.update_plots)
         self.timer.start(33)
 
-    def _queue_trigger_threshold(self, threshold_mv):
-        command = f"TRIG:{threshold_mv:.1f}\n".encode("ascii")
+    def _queue_stream_command(self):
         try:
-            self.trigger_command_queue.put_nowait(command)
+            self.command_queue.put_nowait(STREAM_COMMAND)
         except queue.Full:
             try:
-                self.trigger_command_queue.get_nowait()
+                self.command_queue.get_nowait()
             except queue.Empty:
                 pass
-            self.trigger_command_queue.put_nowait(command)
+            self.command_queue.put_nowait(STREAM_COMMAND)
 
     def _update_manual_controls(self):
         enabled = self.y_range_checkbox.isChecked()
@@ -288,33 +284,37 @@ class PlotWindow(QtWidgets.QMainWindow):
     def _refresh_curves(self):
         self._update_manual_controls()
 
-        if self.latest_volts is None:
+        if self.buffer_fill <= 0:
             for curve in self.curves:
                 curve.setData([], [])
             if self.y_range_checkbox.isChecked():
-                self.plots[0].setYRange(
-                    self.y_min_spin.value() / 1000.0,
-                    self.y_max_spin.value() / 1000.0,
-                    padding=0,
-                )
+                y_low = min(
+                    self.y_min_spin.value(), self.y_max_spin.value()
+                ) / 1000.0
+                y_high = max(
+                    self.y_min_spin.value(), self.y_max_spin.value()
+                ) / 1000.0
+                if y_high <= y_low:
+                    y_high = y_low + 1e-4
             else:
-                self.plots[0].setYRange(-1e-4, 1e-4, padding=0)
+                y_low, y_high = -1e-4, 1e-4
+            self.plots[0].setYRange(y_low, y_high, padding=0)
             return
 
-        volts = self.latest_volts
-        sample_count = volts.shape[0]
-        time_ms = (
-            np.arange(sample_count) - PRE_SAMPLES
-        ) / float(SAMPLE_RATE) * 1000.0
+        n = self.buffer_fill
+        volts = self.buffer[-n:]
+        time_s = (
+            np.arange(n, dtype=np.float64) - (n - 1)
+        ) / float(DISPLAY_SAMPLE_RATE)
 
         display = volts.copy()
         if self.dc_checkbox.isChecked():
-            # Per-channel DC removal over the visible burst.
+            # Per-channel DC removal over the visible window.
             display = display - display.mean(axis=0, keepdims=True)
 
         for channel in range(4):
             self.curves[channel].setData(
-                time_ms, display[:, channel]
+                time_s, display[:, channel]
             )
 
         if self.y_range_checkbox.isChecked():
@@ -343,9 +343,15 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         # Plot 0 owns the linked Y axis; the other plots follow it.
         self.plots[0].setYRange(y_low, y_high, padding=0)
-        self.plots[0].setXRange(
-            time_ms[0], time_ms[-1], padding=0
-        )
+        if n > 1:
+            self.plots[0].setXRange(
+                time_s[0], time_s[-1], padding=0
+            )
+        else:
+            half = 0.5 / float(DISPLAY_SAMPLE_RATE)
+            self.plots[0].setXRange(
+                time_s[0] - half, time_s[0] + half, padding=0
+            )
 
     def update_plots(self):
 
@@ -359,9 +365,19 @@ class PlotWindow(QtWidgets.QMainWindow):
 
             volts = samples.astype(np.float32)
             volts *= ADC_RANGE_VOLTS / 32768.0
-            self.latest_volts = volts
-            self.burst_count += 1
-            self.total_samples += len(volts)
+
+            n = volts.shape[0]
+            if n >= DISPLAY_SAMPLES:
+                self.buffer[:] = volts[-DISPLAY_SAMPLES:]
+                self.buffer_fill = DISPLAY_SAMPLES
+            else:
+                self.buffer[:-n] = self.buffer[n:]
+                self.buffer[-n:] = volts
+                self.buffer_fill = min(
+                    DISPLAY_SAMPLES, self.buffer_fill + n
+                )
+
+            self.total_samples += n
             self.last_packet_time = time.time()
             received = True
 
@@ -370,19 +386,25 @@ class PlotWindow(QtWidgets.QMainWindow):
 
         elapsed = time.time() - self.last_packet_time
 
-        if elapsed < 2.0:
+        if self.last_packet_time > 0 and elapsed < 2.0:
             self.status.setText(
-                f"Burst mode | bursts: {self.burst_count} | "
-                f"last window: {WINDOW_SAMPLES} samples | "
-                f"{SAMPLE_RATE:,} samples/s/channel"
+                f"Live waveforms | display: "
+                f"{DISPLAY_SAMPLE_RATE / 1000.0:.0f} kSPS | window: "
+                f"{DISPLAY_WINDOW_S * 1000.0:.0f} ms | "
+                f"{self.total_samples:,} samples"
             )
-        elif self.burst_count == 0:
-            self.status.setText("Waiting for triggered burst...")
+        elif self.last_packet_time == 0:
+            self.status.setText("Waiting for waveform data...")
         else:
             self.status.setText(
-                f"Ready - waiting for tap | bursts: {self.burst_count} | "
-                f"total samples: {self.total_samples:,}"
+                "No waveform data - check device and port"
             )
+
+    def closeEvent(self, event):
+        global running
+        running = False
+        self.timer.stop()
+        event.accept()
 
 
 # ---------------- MAIN ----------------
@@ -392,11 +414,11 @@ def main():
     global running
 
     port = sys.argv[1] if len(sys.argv) > 1 else choose_port()
-    trigger_command_queue = queue.Queue(maxsize=1)
+    command_queue = queue.Queue(maxsize=1)
 
     reader = threading.Thread(
         target=serial_reader,
-        args=(port, trigger_command_queue),
+        args=(port, command_queue),
         daemon=True
     )
 
@@ -404,7 +426,7 @@ def main():
 
     app = QtWidgets.QApplication(sys.argv)
 
-    window = PlotWindow(trigger_command_queue)
+    window = PlotWindow(command_queue)
     window.show()
 
     try:
